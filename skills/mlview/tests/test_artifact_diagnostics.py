@@ -209,6 +209,26 @@ class QuoteMismatchTests(HelperCase):
         doc = document([{"id": "ev", "file": "bom.py", "line": 1, "endLine": 1, "quote": "\ufeffimport sys"}], inspected=("bom.py",))
         self.assertEqual({"rangeLine": 1, "line": 1, "column": 8, "startColumn": 1, "quote": "import sys", "cited": "import os"}, self.mismatch(doc)["difference"])
 
+    def test_find_quote_only_strips_bom_on_line_one(self):
+        # A leading BOM in the quote must not suggest a range past line 1 that fails exact validation.
+        doc = document([{"id": "ev", "file": "train.py", "line": 1, "endLine": 1, "quote": "\ufeffdef train(model, data):"}])
+        error = self.mismatch(doc)
+        self.assertNotIn("foundAt", error)
+
+        # A leading BOM quote matching line 1 is suggested because line 1 accepts a leading BOM.
+        doc = document([{"id": "ev", "file": "train.py", "line": 3, "endLine": 3, "quote": "\ufeffimport torch"}])
+        error = self.mismatch(doc)
+        self.assertEqual({"line": 1, "endLine": 1}, error["foundAt"])
+        doc["evidence"][0].update(line=1, endLine=1)
+        self.assertEqual([], self.errors(doc))
+
+        # A literal BOM on a later line is still matched strictly, and a duplicate match across line 1
+        # and a later line suppresses foundAt.
+        lines = ["import torch", "x = 1", "\ufeffimport torch"]
+        positions = {text: [i] for i, text in enumerate(lines)}
+        self.assertIsNone(artifact._find_quote(lines, ["\ufeffimport torch"], positions, [0]))
+        self.assertEqual((3, 3), artifact._find_quote(["a = 1", "x = 1", "\ufeffx = 1"], ["\ufeffx = 1"], {"a = 1": [0], "x = 1": [1], "\ufeffx = 1": [2]}, [0]))
+
     def test_messages_stay_bounded_for_long_lines(self):
         self.write("long.py", "v = [" + "1, " * 5000 + "]\n")
         quote = "v = [" + "1, " * 2500 + "2, " + "1, " * 2499 + "]"

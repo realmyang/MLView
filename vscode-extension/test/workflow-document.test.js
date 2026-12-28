@@ -413,3 +413,33 @@ test('a JSON object with a non-function toString member is an issue, never a thr
     assert.ok(result.issues.some(issue => issue.path === expected), `${expected}: ${JSON.stringify(result.issues)}`);
   }
 });
+
+test('workflow validator contains files when the workspace root is a filesystem root', async () => {
+  const dir = fs.realpathSync(fixture('mlview-fsroot-'));
+  const file = path.join(dir, 'pipeline.py');
+  fs.writeFileSync(file, 'fit()\n');
+  const fsRoot = path.parse(file).root;
+  const rel = path.relative(fsRoot, file).split(path.sep).join('/');
+  const result = await validateWorkflow(document(rel), fsRoot);
+  assert.deepEqual(result.issues, []);
+  assert.deepEqual(result.value.files, [file]);
+});
+
+test('workflow validator caps cited notebook JSON nesting depth at 500 levels', async () => {
+  const root = fixture('mlview-nb-depth-');
+  const makeNotebook = (extraDepth) =>
+    '{"cells":[{"source":["fit()\\n"]}],"extra":' + '['.repeat(extraDepth) + ']'.repeat(extraDepth) + '}';
+  const value = document('flow.ipynb');
+  value.evidence[0] = { id: 'e1', file: 'flow.ipynb', cell: 0, line: 1, endLine: 1, quote: 'fit()' };
+
+  // Root object (1) plus 499 nested arrays = depth 500: accepted.
+  fs.writeFileSync(path.join(root, 'flow.ipynb'), makeNotebook(499));
+  const atLimit = await validateWorkflow(value, root);
+  assert.deepEqual(atLimit.issues, []);
+
+  // Root object (1) plus 500 nested arrays = depth 501: rejected without recursing.
+  fs.writeFileSync(path.join(root, 'flow.ipynb'), makeNotebook(500));
+  const overLimit = await validateWorkflow(value, root);
+  assert.equal(overLimit.value, undefined);
+  assert.deepEqual(overLimit.issues, [{ path: '$.evidence[0].cell', message: 'does not resolve to a notebook cell' }]);
+});

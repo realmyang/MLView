@@ -84,6 +84,12 @@ export function rasterize(svg: string, width: number, height: number, requestedS
       return;
     }
     if (!ctx || typeof canvas.toDataURL !== 'function') {
+      try {
+        canvas.width = 0;
+        canvas.height = 0;
+      } catch (_e) {
+        // Ignore non-writable dimensions on minimal canvas stubs.
+      }
       resolve(null);
       return;
     }
@@ -92,10 +98,21 @@ export function rasterize(svg: string, width: number, height: number, requestedS
     const done = (value: RasterResult | null) => {
       if (settled) return;
       settled = true;
+      image.onload = null;
+      image.onerror = null;
+      // Release the offscreen bitmap backing store immediately once encoding finishes.
+      try {
+        canvas.width = 0;
+        canvas.height = 0;
+      } catch (_e) {
+        // Ignore non-writable dimensions on minimal canvas stubs.
+      }
       resolve(value);
     };
     image.onload = () => {
       try {
+        const drawnWidth = canvas.width;
+        const drawnHeight = canvas.height;
         ctx!.setTransform(scale, 0, 0, scale, 0, 0);
         ctx!.drawImage(image, 0, 0, width, height);
         const url = canvas.toDataURL(PNG_MIME);
@@ -103,7 +120,7 @@ export function rasterize(svg: string, width: number, height: number, requestedS
         const base64 = comma < 0 ? '' : url.slice(comma + 1);
         // `data:,` (or any empty payload) is how a browser says it could not
         // allocate the bitmap; that is a failure, never an empty PNG.
-        done(url === 'data:,' || !base64 ? null : { base64, width: canvas.width, height: canvas.height, scale });
+        done(url === 'data:,' || !base64 ? null : { base64, width: drawnWidth, height: drawnHeight, scale });
       } catch (_e) {
         // A tainted canvas throws here. It should be unreachable — the SVG
         // carries no external reference — so the honest answer is "no PNG".

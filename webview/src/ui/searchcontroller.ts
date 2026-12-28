@@ -82,6 +82,24 @@ export class SearchController {
 
   hideResults(): void {
     this.results.hidden = true;
+    this.input.setAttribute('aria-expanded', 'false');
+    this.input.removeAttribute('aria-activedescendant');
+  }
+
+  /** Refresh open results against the current graph, or drop cached hits when hidden. */
+  refresh(): void {
+    if (!this.input.value) {
+      if (this.result.hits.length) this.clear();
+      return;
+    }
+    if (this.results.hidden) {
+      this.result = EMPTY;
+      this.limit = SEARCH_PAGE;
+      this.cursor = -1;
+      return;
+    }
+    this.limit = SEARCH_PAGE;
+    this.execute(this.input.value);
   }
 
   handleKey(ev: KeyboardEvent): void {
@@ -100,6 +118,7 @@ export class SearchController {
       this.cursor = moveSearchCursor(this.cursor, hits.length, ev.key === 'ArrowDown' ? 1 : -1);
       this.render();
     } else if (ev.key === 'Enter') {
+      if (this.results.hidden) return;
       ev.preventDefault();
       const hit = hits[Math.max(0, this.cursor)];
       if (hit) {

@@ -174,7 +174,7 @@ function overlaps(a: LabelRect, b: LabelRect, pad: number): boolean {
 
 /** A coarse uniform grid, so a label tests a handful of rects instead of all. */
 class RectGrid {
-  private cells = new Map<string, LabelRect[]>();
+  private cells = new Map<number, LabelRect[]>();
 
   add(rect: LabelRect): void {
     const x0 = Math.floor(rect.x / GRID);
@@ -182,8 +182,9 @@ class RectGrid {
     const y0 = Math.floor(rect.y / GRID);
     const y1 = Math.floor((rect.y + rect.h) / GRID);
     for (let gx = x0; gx <= x1; gx++) {
+      const base = gx * 1048576;
       for (let gy = y0; gy <= y1; gy++) {
-        const key = gx + ':' + gy;
+        const key = base + gy;
         const bucket = this.cells.get(key);
         if (bucket) bucket.push(rect);
         else this.cells.set(key, [rect]);
@@ -197,8 +198,9 @@ class RectGrid {
     const y0 = Math.floor((rect.y - pad) / GRID);
     const y1 = Math.floor((rect.y + rect.h + pad) / GRID);
     for (let gx = x0; gx <= x1; gx++) {
+      const base = gx * 1048576;
       for (let gy = y0; gy <= y1; gy++) {
-        const bucket = this.cells.get(gx + ':' + gy);
+        const bucket = this.cells.get(base + gy);
         if (!bucket) continue;
         for (const other of bucket) {
           if (overlaps(rect, other, pad)) return true;

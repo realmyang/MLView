@@ -133,6 +133,8 @@ export class Rail {
    * this it would keep the offset of the claim before.
    */
   private selectionKey = '';
+  /** Detaches any active resize drag listeners from `document`. */
+  private stopGripDrag: (() => void) | null = null;
 
   constructor(cb: RailCallbacks) {
     this.cb = cb;
@@ -340,9 +342,17 @@ export class Rail {
       last = startFraction + dy / bodyH;
       if (this.open) this.cb.onSheetResize(last);
     };
-    const up = () => {
+    const detach = (): void => {
       document.removeEventListener('pointermove', move as EventListener);
       document.removeEventListener('pointerup', up);
+      document.removeEventListener('pointercancel', cancel);
+      if (this.stopGripDrag === detach) this.stopGripDrag = null;
+    };
+    const cancel = (): void => {
+      detach();
+    };
+    const up = (): void => {
+      detach();
       if (!sheetDrag) return;
       if (!dragged) this.cb.onSheetToggle();
       else if (this.open && last < SHEET_COLLAPSE_BELOW) {
@@ -353,6 +363,7 @@ export class Rail {
       }
     };
     on(grip, 'pointerdown', (ev: PointerEvent) => {
+      if (this.stopGripDrag) this.stopGripDrag();
       sheetDrag = this.mode === 'sheet';
       startX = ev.clientX;
       startY = ev.clientY;
@@ -363,8 +374,10 @@ export class Rail {
       startFraction = wasOpen ? Math.min(restore, this.cb.sheetFractionMax()) : 32 / bodyH;
       last = startFraction;
       dragged = false;
+      this.stopGripDrag = detach;
       document.addEventListener('pointermove', move as EventListener);
       document.addEventListener('pointerup', up);
+      document.addEventListener('pointercancel', cancel);
       ev.preventDefault();
     });
     on(grip, 'keydown', (ev: KeyboardEvent) => {
@@ -387,6 +400,10 @@ export class Rail {
       else return;
       ev.preventDefault();
     });
+  }
+
+  destroy(): void {
+    if (this.stopGripDrag) this.stopGripDrag();
   }
 
   update(s: RailState): void {

@@ -45,12 +45,26 @@ export interface ExportRequest {
 }
 
 /**
- * The world rectangle the export draws: the whole frame, every lane and card at natural size.
+ * The world rectangle the export draws: the whole frame, expanded when any routed
+ * cable detour extends past the frame bounds so outer strokes are never clipped.
  * The ... menu offers this one region; the host calls it `all`, this renderer `diagram`.
  */
 export function regionRect(request: ExportRequest): Rect {
   const frame = request.plan.frame;
-  return { x: 0, y: 0, w: frame.width, h: frame.height };
+  let minX = 0;
+  let minY = 0;
+  let maxX = frame.width;
+  let maxY = frame.height;
+  const margin = 12;
+  for (const visual of request.plan.edges) {
+    for (const p of visual.route.points) {
+      if (p.x <= 0 && p.x - margin < minX) minX = p.x - margin;
+      if (p.y <= 0 && p.y - margin < minY) minY = p.y - margin;
+      if (p.x >= frame.width && p.x + margin > maxX) maxX = p.x + margin;
+      if (p.y >= frame.height && p.y + margin > maxY) maxY = p.y + margin;
+    }
+  }
+  return { x: minX, y: minY, w: maxX - minX, h: maxY - minY };
 }
 
 /** Build the picture. Everything downstream is a delivery of this one result. */

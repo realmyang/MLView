@@ -108,9 +108,10 @@ function reasonWord(reasons: StaleReason[]): string {
  */
 export function freshnessSummary(document: WorkflowDocument | null, state: FreshnessState): { text: string; title: string } | null {
   if (!document || state.size === 0) return null;
-  const cited = Array.from(new Set((document.evidence || []).map((item) => item.file)));
+  const citedSet = new Set((document.evidence || []).map((item) => item.file));
+  const cited = Array.from(citedSet);
   const citedStale = cited.filter((file) => state.reasonOf(file));
-  const other = state.paths().filter((file) => cited.indexOf(file) < 0);
+  const other = state.paths().filter((file) => !citedSet.has(file));
   const word = reasonWord(state.list().map((file) => file.reason));
   let text: string;
   if (citedStale.length) {

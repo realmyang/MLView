@@ -110,6 +110,8 @@ export interface ValidateOptions {
 }
 export const MAX_SOURCE_BYTES = 8 * 1024 * 1024;
 export const MAX_DOCUMENT_BYTES = 2 * 1024 * 1024;
+/** Deepest JSON nesting accepted in a cited notebook, matching the helper. */
+const MAX_NOTEBOOK_DEPTH = 500;
 export const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 /** verification.files holds at most 2000 keys, so at most 2000 tracked files can be fingerprinted (mirrors the helper). */
 export const MAX_TRACKED_FILES = 2000;
@@ -618,6 +620,22 @@ function parseJson(text: string): unknown {
         return undefined;
     }
 }
+/** True when a parsed JSON value nests no deeper than `limit` levels (a scalar is 0, `[]` is 1), computed iteratively. */
+function withinJsonDepth(value: unknown, limit: number): boolean {
+    const pending: [unknown, number][] = [[value, 0]];
+    while (pending.length) {
+        const [current, depth] = pending.pop()!;
+        if (!current || typeof current !== 'object')
+            continue;
+        const next = depth + 1;
+        if (next > limit)
+            return false;
+        for (const child of Array.isArray(current) ? current : Object.values(current as Record<string, unknown>))
+            if (child && typeof child === 'object')
+                pending.push([child, next]);
+    }
+    return true;
+}
 /** The source of cell `index`: a string or a list of strings (joined), as the helper accepts; else undefined. */
 function notebookCellSource(notebook: unknown, index: number): string | undefined {
     if (!object(notebook) || !Array.isArray(notebook.cells) || index >= notebook.cells.length)
@@ -684,7 +702,8 @@ export async function validateWorkflow(raw: unknown, root: string, options: Vali
         return loaded.text;
     };
     const staleReason = (failure: ReadFailure): StaleReason => failure === 'missing' ? 'missing' : failure === 'too-large' ? 'too-large' : 'unreadable';
-    const contained = (value: string): boolean => value === realRoot || value.startsWith(realRoot + path.sep);
+    const rootPrefix = realRoot.endsWith(path.sep) ? realRoot : realRoot + path.sep;
+    const contained = (value: string): boolean => value === realRoot || value.startsWith(rootPrefix);
     // realpath already resolves symlinks and canonicalises letter case (macOS, Windows), so only
     // an owned file with more than one hard link can be reached under an unowned real name.
     const ownedIds = new Set((await Promise.all((options.ownedFiles ?? []).map(file => fileIdentity(file, true)))).filter((id): id is string => id !== undefined));
@@ -763,7 +782,10 @@ export async function validateWorkflow(raw: unknown, root: string, options: Vali
                 issues.push({ path: `${at}.cell`, message: 'notebook evidence requires a zero-based cell index' });
                 continue;
             }
-            loaded.notebook ??= { value: parseJson(text) };
+            if (loaded.notebook === undefined) {
+                const parsed = parseJson(text);
+                loaded.notebook = { value: parsed !== undefined && withinJsonDepth(parsed, MAX_NOTEBOOK_DEPTH) ? parsed : undefined };
+            }
             const cellText = notebookCellSource(loaded.notebook.value, e.cell);
             if (cellText === undefined) {
                 issues.push({ path: `${at}.cell`, message: 'does not resolve to a notebook cell' });

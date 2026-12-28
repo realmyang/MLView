@@ -116,17 +116,22 @@ def install(workspace: Path, destination: str = ".agents/skills/mlview", *, forc
     always refused and never deleted; editor and OS files (package_skill.portable) are left alone.
     """
     root = workspace.resolve(strict=True)
-    relative = Path(destination)
-    if not destination or "\\" in destination or relative.is_absolute() or any(part in {"", ".", ".."} for part in destination.split("/")):
+    if not _safe_relative(destination):
         raise ValueError("destination must be a slash-separated relative path within the workspace")
+    relative = Path(*destination.split("/"))
     skill = Path(source) if source is not None else SOURCE
     payload = canonical_files(skill)
     target = root / relative
+    lexical = root
+    for part in relative.parts:
+        lexical = lexical / part
+        if lexical.is_symlink():
+            if lexical == target:
+                raise ValueError("destination must not be a symlink")
+            raise ValueError(f"destination ancestor {lexical.relative_to(root).as_posix()} must not be a symlink")
     resolved_parent = target.parent.resolve(strict=False)
     if not _inside(resolved_parent, root):
         raise ValueError("destination resolves outside the workspace")
-    if target.is_symlink():
-        raise ValueError("destination must not be a symlink")
     resolved_target = target.resolve(strict=False)
     if not _inside(resolved_target, root):
         raise ValueError("destination resolves outside the workspace")
@@ -153,15 +158,20 @@ def install(workspace: Path, destination: str = ".agents/skills/mlview", *, forc
                     if data != payload.get(rel) and (recorded is None or recorded.get(rel) != _sha256(data)))
     if edited and not force:
         raise ValueError(f"destination has local edits: {', '.join(edited)}. Back them up and rerun with --force to replace them.")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.mkdir(exist_ok=True)
-    for rel, data in sorted(payload.items()):
-        if current.get(rel) != data:
-            _write_file(target.joinpath(*rel.split("/")), data, mode_from=skill.joinpath(*rel.split("/")))
+    # Delete obsolete paths before writing new payload files so case-only renames on
+    # case-insensitive file systems and file/directory replacements succeed cleanly.
     for rel in sorted(set(existing) - set(payload)):
         path = target.joinpath(*rel.split("/"))
         path.unlink()
         _remove_empty_parents(path, target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.mkdir(exist_ok=True)
+    for rel, data in sorted(payload.items()):
+        dest = target.joinpath(*rel.split("/"))
+        if dest.exists() and dest.is_dir():
+            dest.rmdir()
+        if current.get(rel) != data or not dest.is_file():
+            _write_file(dest, data, mode_from=skill.joinpath(*rel.split("/")))
     manifest = {"format": MANIFEST_FORMAT, "files": {rel: _sha256(data) for rel, data in sorted(payload.items())}}
     _write_file(target / MANIFEST_NAME, (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8"))
     return relative

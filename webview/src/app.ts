@@ -53,7 +53,7 @@ import { selectionAnnouncement } from './ui/selection.js';
 import { ReviewWalk } from './app/walk.js';
 import { WalkFar } from './app/far.js';
 import { WALK_STACKED_W, WalkBar } from './ui/walkbar.js';
-import { sameClaim } from './walk.js';
+import { offeredFilters, sameClaim } from './walk.js';
 import { revisionDiff, sanitizeComparison } from './revisiondiff.js';
 import type { RevisionDiff } from './revisiondiff.js';
 import type { SearchHit } from './search.js';
@@ -550,12 +550,13 @@ export class App implements MLViewApp {
       this.walkBar.update(null);
       return;
     }
+    const counts = walk.counts();
     this.walkBar.update({
       position: walk.position,
       total: walk.list.length,
       filter: walk.filter,
-      counts: walk.counts(),
-      offered: walk.offered(),
+      counts,
+      offered: offeredFilters(counts, walk.changedOffered()),
       status: walk.status,
       narrow: this.chrome.headerLayout === 'narrow',
       stacked: this.walkStacked(),
@@ -666,7 +667,10 @@ export class App implements MLViewApp {
       this.announce(text);
       return false;
     }
-    if (this.sheet.open) this.sheet.hide(null);
+    if (this.sheet.open) {
+      this.sheet.hide(null);
+      this.syncOverlayPhaseIndex();
+    }
     closeComposer(this, false);
     if (this.view.closeOverview(false)) renderChrome(this);
     const expandEnds = (edgeId: string) => {
@@ -728,6 +732,11 @@ export class App implements MLViewApp {
     this.announce('Phase index ' + (shown ? 'shown' : 'hidden') + '.');
   }
 
+  /** Temporarily hide the floating phase index while Legend or Shortcuts is open. */
+  private syncOverlayPhaseIndex(): void {
+    if (this.view) this.view.setOverlaySuppressed(this.legendOpen || (!!this.sheet && this.sheet.open));
+  }
+
   /**
    * The phase overview (Shift+0, the ... menu). Open it over the canvas, or close it and
    * go back to where the reader was. `fromMenu`: the menu gave the focus back to its button, so the
@@ -749,7 +758,8 @@ export class App implements MLViewApp {
 
   setLegend(next: boolean): void {
     this.legendOpen = next;
-    this.legend.setOpen(next);
+    this.legend.setOpen(next, this.view ? this.view.canvasEl : null);
+    this.syncOverlayPhaseIndex();
     renderChrome(this);
     this.saveSoon();
   }
@@ -940,9 +950,11 @@ export class App implements MLViewApp {
     const show = typeof next === 'boolean' ? next : !this.sheet.open;
     if (show) {
       this.sheet.show();
+      this.syncOverlayPhaseIndex();
       return;
     }
     this.sheet.hide(this.view.canvasEl);
+    this.syncOverlayPhaseIndex();
   }
 
   setRailWidth(width: number): void {
@@ -1164,12 +1176,28 @@ export class App implements MLViewApp {
     );
   }
 
+  /** Clear transient gesture and menu state when the displayed document changes. */
+  resetTransientUi(): void {
+    this.doubleClick.dispose();
+    this.doubleClick = new DoubleClickOpener(this.root);
+    if (this.chrome && this.chrome.more.open) this.chrome.more.setOpen(false);
+  }
+
+  /** Expand any collapsed ancestor groups containing an edge's endpoints. */
+  expandEdgeAncestors(edgeId: string): void {
+    const edge = this.index ? this.index.edgeById.get(edgeId) : undefined;
+    if (!edge) return;
+    this.view.expandAncestors(edge.source);
+    this.view.expandAncestors(edge.target);
+  }
+
   /** Select a finding and frame what it cites. `fromList`: chosen in the Findings list, or walked with `n` / `p`. */
   focusIssue(id: string, opts?: { fromList?: 'issues' }): void {
     if (!this.index) return;
     const issue = this.index.issueById.get(id);
     if (!issue) return;
     for (const nodeId of issue.nodeIds) this.view.expandAncestors(nodeId);
+    for (const edgeId of issue.edgeIds) this.expandEdgeAncestors(edgeId);
     this.select({ kind: 'issue', id }, { fromList: opts && opts.fromList });
     // The canvas frames EVERY step the finding cites (and the ends of the connections it
     // cites), below the detail threshold at a zoom up to READABLE_ZOOM.
@@ -1218,6 +1246,7 @@ export class App implements MLViewApp {
     this.disposers = [];
     this.themes.destroy();
     this.chrome.destroy();
+    this.rail.destroy();
     this.walkBar.destroy();
     this.view.destroy();
     this.releasePage();

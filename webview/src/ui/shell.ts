@@ -180,12 +180,14 @@ export function wireCanvasGestures(
 
   disposers.push(
     on(canvas, 'pointerdown', (ev: PointerEvent) => {
-      // A new press starts clean, so a drag whose click never came cannot swallow this one's.
-      dragged = false;
+      // Only the primary button pans or pinches with a mouse; secondary clicks do not.
+      if ((!ev.pointerType || ev.pointerType === 'mouse') && typeof ev.button === 'number' && ev.button !== 0) return;
       // The phase overview covers the canvas and scrolls by itself; a press on it is
       // never a pan or a pinch of the diagram hidden under it.
       const over = ev.target as HTMLElement;
       if (over && over.closest && over.closest('.mlv-overview')) return;
+      // A fresh press starts clean, so a drag whose click never came cannot swallow this one's.
+      if (!pinch.active()) dragged = false;
       // EVERY pointer joins the pinch, wherever it landed, so this stands above the
       // card guard below. A finger placed on a node card must be registered, or
       // `active()` stays false and the second finger starts an ordinary
@@ -196,8 +198,10 @@ export function wireCanvasGestures(
       pinch.down(ev);
       if (pinch.active()) {
         // A second finger turns a drag into a pinch: the one-pointer pan must
-        // let go, or the canvas would pan and scale from the same travel.
+        // let go, or the canvas would pan and scale from the same travel, and
+        // lifting the fingers after the pinch must not clear the selection.
         panning = false;
+        dragged = true;
         canvas.classList.remove('is-panning');
         return;
       }
@@ -234,7 +238,10 @@ export function wireCanvasGestures(
 
   disposers.push(
     on(canvas, 'pointermove', (ev: PointerEvent) => {
-      if (pinch.move(ev)) return;
+      if (pinch.move(ev)) {
+        dragged = true;
+        return;
+      }
       if (!panning) return;
       if (Math.abs(ev.clientX - downX) + Math.abs(ev.clientY - downY) > PAN_CLICK_SLOP_PX) dragged = true;
       viewport.panBy(ev.clientX - lastX, ev.clientY - lastY);

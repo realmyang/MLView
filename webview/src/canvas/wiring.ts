@@ -42,20 +42,6 @@ export function wireNodeEvents(element: HTMLElement, id: string, isGroup: boolea
   const target: HTMLElement = isGroup ? (element.querySelector('.mlv-group__header') as HTMLElement) : element;
   if (!target) return;
 
-  // The chevron owns the collapse gesture outright.
-  const chevron = element.querySelector('.mlv-group__chevron-btn') as HTMLElement | null;
-  if (chevron) {
-    on(chevron, 'click', (ev: MouseEvent) => {
-      ev.preventDefault();
-      ev.stopPropagation();
-      if (port.isGroup(id)) port.toggleCollapse(id);
-    });
-    on(chevron, 'dblclick', (ev: MouseEvent) => {
-      ev.preventDefault();
-      ev.stopPropagation();
-    });
-  }
-
   // A double-click emits click, click, dblclick. Anything that also answers a
   // double-click must therefore hold its single-click back long enough to see
   // the second one, or collapsing a group selects it first. A card
@@ -70,7 +56,22 @@ export function wireNodeEvents(element: HTMLElement, id: string, isGroup: boolea
     clearTimeout(pending);
     pending = null;
   };
-  port.addDisposer(cancelPending);
+  if (collapsible) port.addDisposer(cancelPending);
+
+  // The chevron owns the collapse gesture outright.
+  const chevron = element.querySelector('.mlv-group__chevron-btn') as HTMLElement | null;
+  if (chevron) {
+    on(chevron, 'click', (ev: MouseEvent) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      cancelPending();
+      if (port.isGroup(id)) port.toggleCollapse(id);
+    });
+    on(chevron, 'dblclick', (ev: MouseEvent) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+    });
+  }
 
   on(target, 'click', (ev: MouseEvent) => {
     ev.stopPropagation();

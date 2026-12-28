@@ -67,9 +67,14 @@ export function width(value: string, fontPx: number, mono: boolean, bold: boolea
 
 export function ellipsise(value: string, maxPx: number, fontPx: number, mono: boolean, bold: boolean): string {
   if (width(value, fontPx, mono, bold) <= maxPx) return value;
-  let keep = value.length;
-  while (keep > 1 && width(value.slice(0, keep) + '…', fontPx, mono, bold) > maxPx) keep--;
-  return value.slice(0, Math.max(1, keep)) + '…';
+  let lo = 1;
+  let hi = value.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (width(value.slice(0, mid) + '…', fontPx, mono, bold) <= maxPx) lo = mid;
+    else hi = mid - 1;
+  }
+  return value.slice(0, lo) + '…';
 }
 
 /* ── severity marks ─────────────────────────────────────────────────────── */
@@ -111,6 +116,15 @@ export function badge(counts: IssueCounts, right: number, top: number, palette: 
   return out.join('');
 }
 
+/** Horizontal span reserved by `cluster()` for non-zero severity counts. */
+export function clusterWidth(counts: IssueCounts, size: number): number {
+  let total = 0;
+  for (const sev of SEVERITY_ORDER) {
+    if (counts[sev] > 0) total += size + 2 + width(String(counts[sev]), 10.5, false, false) + 6;
+  }
+  return total;
+}
+
 /** The header cluster: up to three glyphs with their counts, highest first. */
 export function cluster(counts: IssueCounts, right: number, middle: number, size: number, palette: Palette, hc: boolean): string {
   const items: { sev: string; n: number }[] = [];
@@ -118,8 +132,7 @@ export function cluster(counts: IssueCounts, right: number, middle: number, size
     if (counts[sev] > 0) items.push({ sev, n: counts[sev] });
   }
   if (!items.length) return '';
-  let total = 0;
-  for (const item of items) total += size + 2 + width(String(item.n), 10.5, false, false) + 6;
+  const total = clusterWidth(counts, size);
   let x = right - total;
   const out: string[] = [];
   for (const item of items) {

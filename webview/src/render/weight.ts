@@ -40,6 +40,7 @@ const WEIGHT_NUDGE = 13;
 /**
  * Where the `×7` pill goes: the cable's marker point (`markerPoint`), pushed along
  * the route's own normal when a severity glyph or a loop chevron already owns it.
+ * `angle` is the route tangent in degrees (from `midpointOf`).
  */
 export function weightBadgeAt(
   mark: { x: number; y: number },
@@ -48,9 +49,10 @@ export function weightBadgeAt(
 ): { x: number; y: number } {
   if (!occupied) return { x: mark.x, y: mark.y };
   const a = typeof angle === 'number' && isFinite(angle) ? angle : 0;
+  const rad = (a * Math.PI) / 180;
   return {
-    x: mark.x + Math.cos(a + Math.PI / 2) * WEIGHT_NUDGE,
-    y: mark.y + Math.sin(a + Math.PI / 2) * WEIGHT_NUDGE,
+    x: mark.x + Math.cos(rad + Math.PI / 2) * WEIGHT_NUDGE,
+    y: mark.y + Math.sin(rad + Math.PI / 2) * WEIGHT_NUDGE,
   };
 }
 

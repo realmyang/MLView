@@ -264,7 +264,7 @@ def _parse_notebook(text: str) -> Any:
 
 
 def _cited_text(cited: Any, cell: Any, has_cell: bool, root: Path, problems: Problems, file_at: str, cell_at: str,
-                owned: set[tuple[int, int]] | frozenset, cache: dict[str, tuple[bytes, str]], notebooks: dict[str, Any],
+                owned: set[tuple[int, int]] | frozenset, cache: dict[str, tuple[bytes, str, str]], notebooks: dict[str, Any],
                 hashes: dict[str, str] | None = None) -> tuple[str, str, bool] | None:
     """The text a citation addresses, as (rel, text, is_notebook), or None after reporting why not.
 
@@ -284,13 +284,15 @@ def _cited_text(cited: Any, cell: Any, has_cell: bool, root: Path, problems: Pro
         return None
     content = cache.get(rel)
     if content is None:
-        content = _read_source(source_path, problems, file_at)
-        if content is None:
+        read = _read_source(source_path, problems, file_at)
+        if read is None:
             return None
+        raw, text = read
+        content = (raw, text, hashlib.sha256(raw).hexdigest())
         cache[rel] = content
-    raw, text = content
+    _raw, text, digest = content
     if hashes is not None:
-        hashes[rel] = hashlib.sha256(raw).hexdigest()
+        hashes[rel] = digest
     if source_path.suffix.lower() == ".ipynb":
         if not _is_int(cell) or cell < 0:
             problems.add("notebook_cell", cell_at, "notebook evidence requires a zero-based cell index")
@@ -329,25 +331,36 @@ def _find_quote(lines: list[str], quote_lines: list[str], positions: dict[str, l
     nowhere, more than once, or only past the comparison budget. A diagnostic only: the helper never
     rewrites a range.
 
-    The search anchors on the quote line that occurs least often in the source and compares line by
-    line with an early exit, spending at most FIND_BUDGET comparisons (and what is left of the
-    validation's FIND_TOTAL_BUDGET, counted in ``spent``), so its cost stays bounded whatever the
-    quote and the file hold."""
+    Line 1 allows a leading BOM on either side to match validation; every later line matches
+    strictly. The search checks line 1 first, then anchors on the quote line that occurs least often
+    in the source and compares line by line with an early exit, spending at most FIND_BUDGET
+    comparisons (and what is left of the validation's FIND_TOTAL_BUDGET, counted in ``spent``), so
+    its cost stays bounded whatever the quote and the file hold."""
     budget = min(FIND_BUDGET, FIND_TOTAL_BUDGET - spent[0])
-    if budget <= 0:
+    count = len(quote_lines)
+    if budget <= 0 or not count or count > len(lines):
         return None
-    wanted = [_strip_bom(quote_lines[0])] + quote_lines[1:]
-    count = len(wanted)
-    anchor = min(range(count), key=lambda i: len(positions.get(wanted[i], ())))
-    found = None
-    for position in positions.get(wanted[anchor], ()):
+    found: int | None = None
+    k = 0
+    if _strip_bom(lines[0]) == _strip_bom(quote_lines[0]):
+        k = 1
+        while k < count and lines[k] == quote_lines[k]:
+            k += 1
+    budget -= k + 1
+    spent[0] += k + 1
+    if budget < 0:
+        return None
+    if k == count:
+        found = 0
+    anchor = min(range(count), key=lambda i: len(positions.get(quote_lines[i], ())))
+    for position in positions.get(quote_lines[anchor], ()):
         start = position - anchor
-        if start < 0:
+        if start <= 0:
             continue
         if start + count > len(lines):
             break
         k = 0
-        while k < count and lines[start + k] == wanted[k]:
+        while k < count and lines[start + k] == quote_lines[k]:
             k += 1
         budget -= k + 1
         spent[0] += k + 1
@@ -428,7 +441,7 @@ def _quote_mismatch(ev: dict[str, Any], rel: str, cell: Any, lines: list[str], l
 
 def _validate_evidence(doc: dict[str, Any], root: Path, problems: Problems, owned: set[tuple[int, int]] = frozenset()) -> dict[str, str]:
     hashes: dict[str, str] = {}
-    cache: dict[str, tuple[bytes, str]] = {}
+    cache: dict[str, tuple[bytes, str, str]] = {}
     notebooks: dict[str, Any] = {}
     sources: dict[tuple[str, Any], list[str]] = {}
     indexes: dict[tuple[str, Any], dict[str, list[int]]] = {}
@@ -611,11 +624,7 @@ def _basic_shape(doc: Any, p: Problems) -> None:
         elif len(value) > limit: p.add("limit", name, f"must contain at most {limit} items")
     if isinstance(doc.get("phases"), list) and not doc["phases"]: p.add("required", "phases", "must not be empty")
     if isinstance(doc.get("nodes"), list) and not doc["nodes"]: p.add("required", "nodes", "must not be empty")
-    for path, value in _walk_strings(doc):
-        if len(value) > 16000: p.add("text_too_large", path, "string exceeds 16000 characters")
-        if not _encodable(value): p.add("text_encoding", path, "contains an unpaired surrogate; use valid Unicode text")
-    for path, key in _walk_keys(doc):
-        if not _encodable(key): p.add("text_encoding", path, "contains an unpaired surrogate; use valid Unicode text")
+    _check_string_limits(doc, p)
     path_lists = []
     if isinstance(request, dict): path_lists.append(("request.entrypoints", request.get("entrypoints", [])))
     for at, values in path_lists:
@@ -626,37 +635,56 @@ def _basic_shape(doc: Any, p: Problems) -> None:
                     p.add("invalid_path", f"{at}[{i}]", DRIVE_MESSAGE if drive else "must be a slash-separated relative path")
 
 
-def _walk_strings(value: Any, path: str = "$"):
-    """Every string value with its path, in document order (iterative: nesting cannot overflow)."""
-    pending: list[tuple[Any, str]] = [(value, path)]
-    while pending:
-        current, at = pending.pop()
-        if isinstance(current, str):
-            yield at, current
-        elif isinstance(current, dict):
-            pending.extend(reversed([(child, f"{at}.{key}") for key, child in current.items()]))
-        elif isinstance(current, list):
-            pending.extend(reversed([(child, f"{at}[{index}]") for index, child in enumerate(current)]))
+def _format_path(trail: tuple[str | int, ...]) -> str:
+    parts = ["$"]
+    for step in trail:
+        parts.append(f".{step}" if isinstance(step, str) else f"[{step}]")
+    return "".join(parts)
 
 
-def _walk_keys(value: Any, path: str = "$"):
-    """Every object key with its path, in document order (iterative: nesting cannot overflow)."""
-    pending: list[tuple[bool, Any, str]] = [(False, value, path)]
+def _check_string_limits(value: Any, p: Problems) -> None:
+    """Check every string value for length and UTF-8 encodability and every object key for
+    encodability, iteratively without formatting paths for valid ASCII entries."""
+    bad_keys: list[tuple[str | int, ...]] = []
+    pending: list[tuple[bool, Any, tuple[str | int, ...]]] = [(False, value, ())]
     while pending:
-        is_key, current, at = pending.pop()
+        is_key, current, trail = pending.pop()
         if is_key:
-            yield at, current
+            bad_keys.append(trail)
+        elif isinstance(current, str):
+            if len(current) > 16000:
+                p.add("text_too_large", _format_path(trail), "string exceeds 16000 characters")
+            if not current.isascii() and not _encodable(current):
+                p.add("text_encoding", _format_path(trail), "contains an unpaired surrogate; use valid Unicode text")
         elif isinstance(current, dict):
-            entries: list[tuple[bool, Any, str]] = []
+            entries: list[tuple[bool, Any, tuple[str | int, ...]]] = []
             for key, child in current.items():
-                entries.append((True, key, f"{at}.{key}"))
-                entries.append((False, child, f"{at}.{key}"))
-            pending.extend(reversed(entries))
+                if not key.isascii() and not _encodable(key):
+                    entries.append((True, None, trail + (key,)))
+                if isinstance(child, str):
+                    if len(child) > 16000 or not child.isascii():
+                        entries.append((False, child, trail + (key,)))
+                elif isinstance(child, (dict, list)):
+                    entries.append((False, child, trail + (key,)))
+            if entries:
+                pending.extend(reversed(entries))
         elif isinstance(current, list):
-            pending.extend(reversed([(False, child, f"{at}[{index}]") for index, child in enumerate(current)]))
+            entries = []
+            for index, child in enumerate(current):
+                if isinstance(child, str):
+                    if len(child) > 16000 or not child.isascii():
+                        entries.append((False, child, trail + (index,)))
+                elif isinstance(child, (dict, list)):
+                    entries.append((False, child, trail + (index,)))
+            if entries:
+                pending.extend(reversed(entries))
+    for trail in bad_keys:
+        p.add("text_encoding", _format_path(trail), "contains an unpaired surrogate; use valid Unicode text")
 
 
 def _encodable(value: str) -> bool:
+    if value.isascii():
+        return True
     try:
         value.encode("utf-8")
     except UnicodeEncodeError:
@@ -783,8 +811,9 @@ def _hygiene(doc: dict[str, Any], warnings: list[dict[str, str]]) -> None:
     validity, exit codes or publication."""
     nodes, edges, findings, evidence = doc["nodes"], doc["edges"], doc["findings"], doc["evidence"]
     cited: set[str] = set()
-    for item in nodes + edges + findings:
-        cited.update(item["evidence"])
+    for items in (nodes, edges, findings):
+        for item in items:
+            cited.update(item["evidence"])
     for finding in findings:
         cited.update(finding.get("counterEvidence", []))
     unreferenced = [(f"evidence[{i}]", f"evidence {_shown(ev['id'])} is not cited by any node, edge or finding; cite it where it supports a claim, or remove it")
@@ -808,8 +837,15 @@ def _hygiene(doc: dict[str, Any], warnings: list[dict[str, str]]) -> None:
             for i, ev in enumerate(evidence) if ev["endLine"] - ev["line"] + 1 > WIDE_EVIDENCE_LINES]
     for path, message in _capped(wide, "evidence", "wide evidence records"):
         _warn(warnings, "wide_evidence", path, message)
-    overlap = [(f"findings[{i}].counterEvidence[{j}]", f"finding {_shown(finding['id'])} lists evidence {_shown(ref)} in both evidence and counterEvidence; keep it on the side it supports")
-               for i, finding in enumerate(findings) for j, ref in enumerate(finding.get("counterEvidence", [])) if ref in finding["evidence"]]
+    overlap: list[tuple[str, str]] = []
+    for i, finding in enumerate(findings):
+        counter = finding.get("counterEvidence")
+        if not counter:
+            continue
+        supported = set(finding["evidence"])
+        for j, ref in enumerate(counter):
+            if ref in supported:
+                overlap.append((f"findings[{i}].counterEvidence[{j}]", f"finding {_shown(finding['id'])} lists evidence {_shown(ref)} in both evidence and counterEvidence; keep it on the side it supports"))
     for path, message in _capped(overlap, "findings", "overlapping evidence references"):
         _warn(warnings, "evidence_overlap", path, message)
     first: dict[str, int] = {}
@@ -1113,14 +1149,25 @@ def _upsert_draft(draft: Path, collection: str, record: Any, root: Path) -> int:
         print(json.dumps({"ok": False, "errors": invalid}, sort_keys=True)); return 1
     edited = dict(doc)
     records = list(doc[collection])
+    index_by_id: dict[str, int] = {}
+    for index, existing in enumerate(records):
+        if isinstance(existing, dict):
+            existing_id = existing.get("id")
+            if isinstance(existing_id, str):
+                if existing_id in index_by_id:
+                    print(json.dumps({"ok": False, "errors": [{"code": "checkpoint_invalid", "path": collection, "message": "existing draft contains duplicate record IDs"}]})); return 1
+                index_by_id[existing_id] = index
     applied: list[dict[str, str]] = []
     for item in batch:
-        matches = [index for index, existing in enumerate(records) if isinstance(existing, dict) and existing.get("id") == item["id"]]
-        if len(matches) > 1:
-            print(json.dumps({"ok": False, "errors": [{"code": "checkpoint_invalid", "path": collection, "message": "existing draft contains duplicate record IDs"}]})); return 1
-        if matches: records[matches[0]] = item
-        else: records.append(item)
-        applied.append({"id": item["id"], "action": "replaced" if matches else "inserted"})
+        item_id = item["id"]
+        match = index_by_id.get(item_id)
+        if match is not None:
+            records[match] = item
+            applied.append({"id": item_id, "action": "replaced"})
+        else:
+            index_by_id[item_id] = len(records)
+            records.append(item)
+            applied.append({"id": item_id, "action": "inserted"})
     edited[collection] = records
     edited.pop("verification", None)
     warnings: list[dict[str, str]] = []
@@ -1141,7 +1188,10 @@ def _upsert_draft(draft: Path, collection: str, record: Any, root: Path) -> int:
         _match_mode(temp_name, draft)
         os.replace(temp_name, draft)
     finally:
-        if os.path.exists(temp_name): os.unlink(temp_name)
+        try:
+            if os.path.exists(temp_name): os.unlink(temp_name)
+        except OSError:
+            pass
     result: dict[str, Any] = {"ok": True, "errors": [], "draft": draft.relative_to(root).as_posix(), "collection": collection, "records": applied}
     if not isinstance(record, list):
         result.update(applied[0])
@@ -1211,7 +1261,10 @@ def _publish_locked(doc: dict[str, Any], hashes: dict[str, str], root: Path, out
         _match_mode(temp_name, output)
         os.replace(temp_name, output)
     finally:
-        if os.path.exists(temp_name): os.unlink(temp_name)
+        try:
+            if os.path.exists(temp_name): os.unlink(temp_name)
+        except OSError:
+            pass
     result: dict[str, Any] = {"ok": True, "errors": [], "output": output_name, "revision": doc["revision"]["id"]}
     if warnings: result["warnings"] = warnings
     print(json.dumps(result, sort_keys=True)); return 0
@@ -1229,6 +1282,27 @@ def _output_problem(value: str) -> str | None:
     if not value.translate(_ASCII_LOWER).endswith(ARTIFACT_SUFFIX):
         return "must be a workspace-relative path ending in .mlview.json"
     return None
+
+
+def _unsafe_output_path(output_arg: PurePosixPath, root: Path) -> bool:
+    """True when any component of output_arg under root is a symbolic link or escapes root."""
+    lexical = root
+    for part in output_arg.parts:
+        lexical = lexical / part
+        try:
+            if lexical.is_symlink():
+                return True
+        except OSError:
+            return True
+    output = root.joinpath(*output_arg.parts)
+    try:
+        if output.is_symlink():
+            return True
+        output.parent.resolve(strict=False).relative_to(root)
+        output.resolve(strict=False).relative_to(root)
+    except (OSError, ValueError, RuntimeError):
+        return True
+    return False
 
 
 def _default_evidence_id(rel: str, cell: int | None, start: int, end: int) -> str:
@@ -1334,7 +1408,7 @@ def _main(argv: list[str] | None) -> int:
                 print(json.dumps({"ok": False, "errors": [{"code": "draft_io", "path": "draft", "message": "could not preserve the edited draft"}]})); return 1
         finally:
             try: lock.unlink()
-            except FileNotFoundError: pass
+            except OSError: pass
     p = Problems()
     draft = _input_path(args.draft, root, p)
     raw_draft = _read_input(draft, p, "draft", relative=not Path(args.draft).is_absolute()) if draft is not None else None
@@ -1346,7 +1420,9 @@ def _main(argv: list[str] | None) -> int:
     # The draft and the artifact are MLView files under any name.
     owned_files: list[Path] = [draft]
     if args.command == "publish" and _output_problem(args.output) is None:
-        owned_files.append(root.joinpath(*PurePosixPath(args.output).parts))
+        candidate_output = PurePosixPath(args.output)
+        if not _unsafe_output_path(candidate_output, root):
+            owned_files.append(root.joinpath(*candidate_output.parts))
     warnings: list[dict[str, str]] = []
     errors, hashes = validate(doc, root, warnings=warnings, owned_files=owned_files)
     errors = p.items + errors
@@ -1361,9 +1437,8 @@ def _main(argv: list[str] | None) -> int:
         print(json.dumps({"ok": False, "errors": [{"code": "output_path", "path": "--output", "message": problem}]})); return 1
     output_arg = PurePosixPath(args.output)
     output = root.joinpath(*output_arg.parts)
-    try: output.resolve(strict=False).parent.relative_to(root)
-    except (OSError, ValueError, RuntimeError):
-        print(json.dumps({"ok": False, "errors": [{"code": "output_path", "path": "--output", "message": "must stay within the workspace"}]})); return 1
+    if _unsafe_output_path(output_arg, root):
+        print(json.dumps({"ok": False, "errors": [{"code": "output_path", "path": "--output", "message": "must stay within the workspace and must not traverse or overwrite a symbolic link"}]})); return 1
     try:
         output.parent.mkdir(parents=True, exist_ok=True)
     except OSError:
@@ -1383,7 +1458,7 @@ def _main(argv: list[str] | None) -> int:
             print(json.dumps({"ok": False, "errors": [{"code": "publication_io", "path": "--output", "message": "could not write the published artifact"}]})); return 1
     finally:
         try: lock.unlink()
-        except FileNotFoundError: pass
+        except OSError: pass
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -30,17 +30,34 @@ export type TraceReach = 'direct' | 'lineage';
 
 /** Everything reachable from `id` in either direction. */
 export function lineageOf(routes: RoutedEdge[], id: string): Lineage {
+  const outAdj = new Map<string, RoutedEdge[]>();
+  const inAdj = new Map<string, RoutedEdge[]>();
+  for (const route of routes) {
+    let outList = outAdj.get(route.source);
+    if (!outList) {
+      outList = [];
+      outAdj.set(route.source, outList);
+    }
+    outList.push(route);
+    let inList = inAdj.get(route.target);
+    if (!inList) {
+      inList = [];
+      inAdj.set(route.target, inList);
+    }
+    inList.push(route);
+  }
   const nodes = new Set<string>([id]);
   const edges = new Set<string>();
   const walk = (forward: boolean) => {
+    const adj = forward ? outAdj : inAdj;
     const stack = [id];
     const seen = new Set<string>([id]);
     while (stack.length) {
       const cur = stack.pop()!;
-      for (const route of routes) {
-        const from = forward ? route.source : route.target;
+      const incident = adj.get(cur);
+      if (!incident) continue;
+      for (const route of incident) {
         const to = forward ? route.target : route.source;
-        if (from !== cur) continue;
         edges.add(route.id);
         if (seen.has(to)) continue;
         seen.add(to);
@@ -78,7 +95,7 @@ export function reachOf(routes: RoutedEdge[], id: string, reach: TraceReach): Li
  */
 export function applyTrace(targets: TraceTargets, routes: RoutedEdge[], id: string | null, cls: string, reach: TraceReach): void {
   for (const element of targets.nodes.values()) element.classList.remove('is-lit');
-  for (const element of targets.edges.values()) element.classList.remove('is-lit');
+  for (const element of new Set(targets.edges.values())) element.classList.remove('is-lit');
   if (!id) {
     targets.canvas.classList.remove(cls);
     return;

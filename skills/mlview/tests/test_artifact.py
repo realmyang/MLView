@@ -1000,5 +1000,83 @@ class ArtifactTests(unittest.TestCase):
                 doc = document(); doc["verification"] = {"files": {}, "publishedAt": value}
                 self.assertEqual(set() if valid else {"format"}, self.codes(doc))
 
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_publish_rejects_direct_and_boomerang_symlink_outputs(self):
+        expected = [{"code": "output_path", "path": "--output",
+                     "message": "must stay within the workspace and must not traverse or overwrite a symbolic link"}]
+        # Direct symlink to a project file inside the workspace must not be overwritten.
+        direct = self.root / "direct.mlview.json"
+        direct.symlink_to(self.root / "train.py")
+        before = (self.root / "train.py").read_bytes()
+        result = self.run_cli("publish", document(), output="direct.mlview.json")
+        self.assertEqual(1, result.returncode)
+        self.assertEqual(expected, json.loads(result.stdout)["errors"])
+        self.assertEqual(before, (self.root / "train.py").read_bytes())
+        self.assertFalse((self.root / "direct.mlview.json.lock").exists())
+
+        # Symlinked ancestor inside the workspace is rejected before mkdir or lock creation.
+        real_dir = self.root / "real"
+        real_dir.mkdir()
+        (self.root / "alias").symlink_to(real_dir, target_is_directory=True)
+        result = self.run_cli("publish", document(), output="alias/nested/workflow.mlview.json")
+        self.assertEqual(1, result.returncode)
+        self.assertEqual(expected, json.loads(result.stdout)["errors"])
+        self.assertEqual([], list(real_dir.iterdir()))
+
+        # Boomerang symlink that leaves the workspace and points back inside is rejected.
+        with tempfile.TemporaryDirectory() as outside_dir:
+            outside = Path(outside_dir)
+            (outside / "back").symlink_to(real_dir, target_is_directory=True)
+            (self.root / "hop").symlink_to(outside, target_is_directory=True)
+            result = self.run_cli("publish", document(), output="hop/back/workflow.mlview.json")
+            self.assertEqual(1, result.returncode)
+            self.assertEqual(expected, json.loads(result.stdout)["errors"])
+            self.assertEqual([], list(real_dir.iterdir()))
+
+    def test_cited_file_is_hashed_once_across_many_evidence_records(self):
+        (self.root / "train.py").write_text("".join(f"line_{i} = {i}\n" for i in range(40)), encoding="utf-8")
+        doc = document()
+        doc["evidence"] = [{"id": f"ev{i}", "file": "train.py", "line": i + 1, "endLine": i + 1, "quote": f"line_{i} = {i}"} for i in range(40)]
+        doc["nodes"][0]["evidence"] = ["ev0"]
+        expected_digest = hashlib.sha256((self.root / "train.py").read_bytes()).hexdigest()
+        with mock.patch.object(artifact.hashlib, "sha256", wraps=hashlib.sha256) as spy:
+            errors, hashes = artifact.validate(doc, self.root)
+        self.assertEqual([], errors)
+        self.assertEqual(expected_digest, hashes["train.py"])
+        self.assertEqual(1, spy.call_count)
+
+    def test_cleanup_oserror_preserves_single_json_stdout_contract(self):
+        draft = self.write_draft(document())
+        real_unlink = Path.unlink
+        def failing_lock_unlink(path, *args, **kwargs):
+            if path.name.endswith(".lock"):
+                raise PermissionError("locked by external handle")
+            return real_unlink(path, *args, **kwargs)
+        with mock.patch.object(Path, "unlink", failing_lock_unlink):
+            code, response = self.run_main("publish", str(draft), "--workspace", str(self.root))
+        self.assertEqual(0, code)
+        self.assertTrue(response["ok"])
+        self.assertTrue((self.root / "workflow.mlview.json").is_file())
+        (self.root / "workflow.mlview.json.lock").unlink(missing_ok=True)
+
+        record = {"id": "n", "label": "Updated", "phase": "p", "basis": "observed", "evidence": ["ev"]}
+        (self.root / "record.json").write_text(json.dumps(record), encoding="utf-8")
+        with mock.patch.object(Path, "unlink", failing_lock_unlink):
+            code, response = self.run_main("upsert", "draft.json", "--workspace", str(self.root), "--collection", "nodes", "--record", "record.json")
+        self.assertEqual(0, code)
+        self.assertTrue(response["ok"])
+        (self.root / "draft.json.lock").unlink(missing_ok=True)
+
+    def test_upsert_detects_duplicate_ids_in_existing_collection(self):
+        doc = document()
+        doc["nodes"].append({"id": "n", "label": "Duplicate", "phase": "p", "basis": "observed", "evidence": ["ev"]})
+        draft = self.write_draft(doc)
+        replacement = {"id": "n2", "label": "New", "phase": "p", "basis": "observed", "evidence": ["ev"]}
+        stdout = StringIO()
+        with mock.patch.object(artifact, "validate", return_value=([], {})), redirect_stdout(stdout):
+            code = artifact._upsert_draft(draft, "nodes", replacement, self.root)
+        self.assertEqual(1, code)
+        self.assertEqual("checkpoint_invalid", json.loads(stdout.getvalue())["errors"][0]["code"])
+
 
 if __name__ == "__main__": unittest.main()

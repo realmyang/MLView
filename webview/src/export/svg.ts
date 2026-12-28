@@ -51,6 +51,7 @@ import {
   badge,
   boundsOf,
   cluster,
+  clusterWidth,
   ellipsise,
   esc,
   glyphPath,
@@ -344,11 +345,12 @@ function nodeCard(
   out.push('<title>' + esc(ariaLabelFor(visual as any)) + '</title>');
 
   const stroke = visual.stale ? palette.sevMedium : top ? severityColor(palette, top) : dash ? palette.text2 : palette.nodeEdge;
+  const linecap = basisLinecap(n.basis);
   out.push(
     '<rect x="' + num(box.x) + '" y="' + num(box.y) + '" width="' + num(box.w) + '" height="' + num(box.h) +
       '" rx="' + CARD_R + '" fill="' + esc(palette.surface) + '" stroke="' + esc(stroke) +
       '" stroke-width="' + (dash ? 1.5 : 1) + '"' + (top && !visual.stale ? ' stroke-opacity="0.75"' : '') +
-      (dash ? ' stroke-dasharray="' + dash + '" stroke-linecap="round"' : '') + '/>',
+      (dash ? ' stroke-dasharray="' + dash + '" stroke-linecap="' + linecap + '"' : '') + '/>',
   );
   out.push(
     '<rect x="' + num(box.x + 0.5) + '" y="' + num(box.y + 1) + '" width="' + RAIL_W +
@@ -389,10 +391,12 @@ function nodeCard(
     // The cell reference (or, on a `.py` path, the line number) is reserved
     // out of the budget first, so a path too long for the card loses the
     // directory rather than the answer — the DOM card does the same in CSS.
-    const locBits = locParts(n.loc);
-    const tailPx = width(locBits.tail, FS_LOC, true, false);
-    const loc = ellipsise(locBits.head, Math.max(12, tw - tailPx), FS_LOC, true, false) + locBits.tail;
-    out.push(text(loc, tx, box.y + Y_LOC + shift, { size: FS_LOC, fill: palette.text3, mono: true }));
+    if (n.loc && n.loc.file) {
+      const locBits = locParts(n.loc);
+      const tailPx = width(locBits.tail, FS_LOC, true, false);
+      const loc = ellipsise(locBits.head, Math.max(12, tw - tailPx), FS_LOC, true, false) + locBits.tail;
+      out.push(text(loc, tx, box.y + Y_LOC + shift, { size: FS_LOC, fill: palette.text3, mono: true }));
+    }
   }
 
   // The one chip row is a collapsed group's count, as on the DOM card.
@@ -414,7 +418,17 @@ function nodeCard(
 
   if (top && !groupLike) out.push(badge(visual.counts, box.x + box.w + 6, box.y - 6, palette, hc, visual.findings || []));
   else if (groupLike && countsTotal(visual.counts) > 0) {
-    out.push(cluster(visual.counts, box.x + box.w + 6, box.y + 4, 14, palette, hc));
+    const right = box.x + box.w + 6;
+    const midY = box.y + 4;
+    const pillW = clusterWidth(visual.counts, 14) + 6;
+    const pillH = 20;
+    const pillStroke = top ? severityColor(palette, top) : palette.border;
+    out.push(
+      '<rect x="' + num(right - pillW) + '" y="' + num(midY - pillH / 2) + '" width="' + num(pillW) +
+        '" height="' + pillH + '" rx="' + num(pillH / 2) + '" fill="' + esc(palette.surface) +
+        '" stroke="' + esc(pillStroke) + '" stroke-opacity="0.45" stroke-width="1"/>',
+    );
+    out.push(cluster(visual.counts, right, midY, 14, palette, hc));
   }
   out.push(basisTagMarkup(n.basis, box.x + TAG_LEFT, box.y + box.h - TAG_H / 2, palette));
   out.push('</g>');
@@ -451,6 +465,11 @@ function basisDash(basis: string | undefined): string {
   return basis === 'inferred' ? DASH_INFERRED : basis === 'unresolved' ? DASH_UNRESOLVED : '';
 }
 
+/** Inferred dashes use butt caps to match live CSS; unresolved dots and solid strokes use round caps. */
+function basisLinecap(basis: string | undefined): string {
+  return basis === 'inferred' ? 'butt' : 'round';
+}
+
 /** The basis tag the DOM card carries (`render/nodes.ts` basisTag), at world size; '' when observed. */
 function basisTagMarkup(basis: string | undefined, x: number, middle: number, palette: Palette): string {
   const label = basisTagText(basis);
@@ -480,10 +499,11 @@ function groupFrame(
   out.push('<title>' + esc(ariaLabelFor(visual as any)) + '</title>');
   // A neutral frame, solid unless the group itself is inferred (dashed) or unresolved
   // (dotted) — the same code the cards use. No phase colour: on screen it is on the cards only.
+  const linecap = basisLinecap(n.basis);
   out.push(
     '<rect x="' + num(box.x) + '" y="' + num(box.y) + '" width="' + num(box.w) + '" height="' + num(box.h) +
       '" rx="' + GROUP_R + '" fill="none" stroke="' + esc(dash ? palette.text2 : palette.border) + '" stroke-width="' + (dash ? 1.5 : 1) + '"' +
-      (dash ? ' stroke-dasharray="' + dash + '" stroke-linecap="round"' : '') + '/>',
+      (dash ? ' stroke-dasharray="' + dash + '" stroke-linecap="' + linecap + '"' : '') + '/>',
   );
   const iconY = box.y + (GROUP_HEADER_H - 14) / 2;
   out.push(glyphPath(kindPath(nodeGlyphKind(n, false)), box.x + 8, iconY, 14 / 16, palette.text2, 1.3));
@@ -548,10 +568,11 @@ function edgeMarkup(
     '<g data-edge-kind="' + esc(r.kind) + '"' + (weighted ? ' data-edge-weight="' + weight + '"' : '') +
       (visual.basis ? ' data-basis="' + esc(visual.basis) + '"' : '') + '>',
   ];
+  const linecap = basisLinecap(visual.basis);
   out.push(
     '<path data-edge-id="' + esc(r.id) + '" data-edge-ids="' + esc(r.ids.join(' ')) +
       '" d="' + esc(r.d) + '" fill="none" stroke="' + esc(colour) + '" stroke-width="' + num(strokeW) +
-      '" stroke-linecap="round" stroke-linejoin="round"' +
+      '" stroke-linecap="' + linecap + '" stroke-linejoin="round"' +
       (dash ? ' stroke-dasharray="' + dash + '"' : '') +
       (visual.severity ? ' stroke-opacity="0.85"' : '') + '/>',
   );

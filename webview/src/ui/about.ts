@@ -208,8 +208,7 @@ export function renderAboutPane(panel: HTMLElement, s: AboutPaneState): void {
 
   // The cited files, each with its freshness (colour only for a problem).
   const files = section(root, 'files', 'Cited files');
-  const cited: string[] = [];
-  for (const item of doc.evidence || []) if (cited.indexOf(item.file) < 0) cited.push(item.file);
+  const cited = Array.from(new Set((doc.evidence || []).map((item) => item.file)));
   if (!cited.length) {
     add(files, el('p', 'mlv-about__note', 'No file is cited.'));
   } else {

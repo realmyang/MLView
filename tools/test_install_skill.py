@@ -136,6 +136,37 @@ class InstallManifestTests(unittest.TestCase):
                 installer.install(self.workspace, force=force)
         self.assertEqual("keep", (self.target / "references/personal.md").read_text(encoding="utf-8"))
 
+    def test_upgrade_handles_case_only_rename_and_file_directory_replacement(self):
+        (self.source / "references/CaseGuide.md").write_bytes(b"case guide v1\n")
+        installer.install(self.workspace)
+        self.assertEqual(b"case guide v1\n", (self.target / "references/CaseGuide.md").read_bytes())
+
+        # Case-only rename in the source skill must keep the new file on case-insensitive file systems.
+        (self.source / "references/CaseGuide.md").unlink()
+        (self.source / "references/caseguide.md").write_bytes(b"case guide v2\n")
+        installer.install(self.workspace)
+        self.assertIn("caseguide.md", os.listdir(self.target / "references"))
+        self.assertEqual(b"case guide v2\n", (self.target / "references/caseguide.md").read_bytes())
+        self.assertNotIn("references/CaseGuide.md", self.manifest()["files"])
+        self.assertIn("references/caseguide.md", self.manifest()["files"])
+        report, ok = installer.doctor(self.workspace)
+        self.assertTrue(ok, report)
+
+        # File replaced by directory and directory replaced by file both succeed cleanly.
+        (self.source / "references/item").write_bytes(b"plain file\n")
+        installer.install(self.workspace)
+        self.assertTrue((self.target / "references/item").is_file())
+        (self.source / "references/item").unlink()
+        (self.source / "references/item").mkdir()
+        (self.source / "references/item/doc.md").write_bytes(b"nested\n")
+        installer.install(self.workspace)
+        self.assertEqual(b"nested\n", (self.target / "references/item/doc.md").read_bytes())
+        (self.source / "references/item/doc.md").unlink()
+        (self.source / "references/item").rmdir()
+        (self.source / "references/item").write_bytes(b"plain file again\n")
+        installer.install(self.workspace)
+        self.assertEqual(b"plain file again\n", (self.target / "references/item").read_bytes())
+
     def test_command_line_force_flag(self):
         env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
         first = subprocess.run([sys.executable, str(SCRIPT), str(self.workspace)], capture_output=True, text=True, env=env)
@@ -167,9 +198,22 @@ class InstallerTests(unittest.TestCase):
 
     def test_rejects_nonportable_destination_syntax(self):
         with tempfile.TemporaryDirectory() as temp:
-            for destination in (".", ".agents//skills/mlview", r".agents\skills\mlview"):
+            for destination in (".", ".agents//skills/mlview", r".agents\skills\mlview", "a\x00b", "C:skills/mlview", "/abs/mlview"):
                 with self.subTest(destination=destination), self.assertRaises(ValueError):
                     installer.install(Path(temp), destination)
+
+    def test_rejects_symlinked_ancestor_inside_workspace(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            real_agents = root / "real_agents"
+            real_agents.mkdir()
+            try:
+                (root / ".agents").symlink_to(real_agents, target_is_directory=True)
+            except OSError as exc:
+                self.skipTest(f"symlink creation unavailable: {exc}")
+            with self.assertRaisesRegex(ValueError, "must not be a symlink"):
+                installer.install(root)
+            self.assertEqual([], list(real_agents.iterdir()))
 
     def test_rejects_symlinked_parent_escape(self):
         with tempfile.TemporaryDirectory() as temp, tempfile.TemporaryDirectory() as outside:

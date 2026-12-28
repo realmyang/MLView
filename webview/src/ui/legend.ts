@@ -13,6 +13,7 @@
 
 import { add, el, iconButton, on, svg } from '../dom.js';
 import { uiIcon } from '../icons.js';
+import { restoreFocus } from './focustrap.js';
 import { severityGlyph, SEVERITY_ORDER, SEVERITY_WORD } from '../markers.js';
 import { ARROW_HEAD } from '../render/edges.js';
 import { basisTagText } from '../render/nodes.js';
@@ -190,6 +191,8 @@ export class Legend {
   private body: HTMLElement;
   private toggleBtn: HTMLButtonElement;
   private openState = false;
+  /** What had the focus when the legend opened; it gets it back on close. */
+  private opener: HTMLElement | null = null;
 
   constructor(onToggle: (open: boolean) => void) {
     this.root = el('aside', 'mlv-legend');
@@ -201,7 +204,7 @@ export class Legend {
     this.toggleBtn = iconButton('mlv-btn mlv-btn--icon mlv-legend__close', 'Close legend');
     this.toggleBtn.appendChild(uiIcon('close', 12));
     on(this.toggleBtn, 'click', () => {
-      this.setOpen(false);
+      this.setOpen(false, null, true);
       onToggle(false);
     });
     head.appendChild(this.toggleBtn);
@@ -258,9 +261,23 @@ export class Legend {
     add(dd, el('span', 'mlv-legend__authored', ' ' + parts.join(' ')));
   }
 
-  setOpen(next: boolean): void {
+  setOpen(next: boolean, fallback: HTMLElement | null = null, forceRestore = false): void {
+    const wasOpen = this.openState;
+    const doc = this.root.ownerDocument;
+    const active = doc ? (doc.activeElement as HTMLElement | null) : null;
+    if (next && !wasOpen) {
+      this.opener = active && !this.root.contains(active) && active !== doc?.body ? active : null;
+    }
+    const hadFocus = !active || active === doc?.body || this.root.contains(active);
     this.openState = next;
     this.root.hidden = !next;
+    if (!next && wasOpen) {
+      const opener = this.opener;
+      this.opener = null;
+      if (forceRestore || hadFocus) {
+        restoreFocus(opener, fallback || (this.root.closest('.mlv-canvas') as HTMLElement | null));
+      }
+    }
   }
 
   toggle(): boolean {

@@ -145,7 +145,7 @@ export class Emphasis {
   applySelection(sel: Sel | null): void {
     const ctx = this.ctx;
     for (const element of ctx.nodeEls().values()) element.classList.remove('is-selected');
-    for (const element of ctx.edgeEls().values()) element.classList.remove('is-selected');
+    for (const element of new Set(ctx.edgeEls().values())) element.classList.remove('is-selected');
     clear(ctx.connectors);
     // Clicking a CARD produces no flow: a pulse on every click makes ordinary
     // navigation twitch. Selecting an EDGE latches one.
@@ -200,11 +200,10 @@ export class Emphasis {
         ctx.canvas.setAttribute('aria-activedescendant', element.id);
       }
     }
+    const edgeEls = ctx.edgeEls();
     for (const edgeId of issue.edgeIds) {
-      for (const [id, element] of ctx.edgeEls()) {
-        const ids = (element.getAttribute('data-edge-ids') || id).split(' ');
-        if (ids.indexOf(edgeId) >= 0) element.classList.add('is-selected');
-      }
+      const element = edgeEls.get(edgeId);
+      if (element) element.classList.add('is-selected');
     }
     drawIssueConnectors(ctx.connectors, index, frame, ctx.collapsed(), issue);
   }

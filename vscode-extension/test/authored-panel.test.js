@@ -793,3 +793,358 @@ test('an open, saved BOM file whose editor text lacks the BOM stays fresh', asyn
   fixture.panel.fire({v:1,type:'openLocation',evidenceId:'e'});
   await helpers.waitFor(()=>vscode.__recorded.shownDocuments.length===1,'fresh BOM evidence did not open');
 });
+
+test('malformed or throwing exportFile payloads always answer requestId as failed', async () => {
+  const fixture = await openFixture({});
+  const svg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"></svg>').toString('base64');
+  fixture.panel.fire({ v: 1, type: 'exportFile', kind: 'svg', data: svg, scope: JSON.parse('{"toString":1}'), requestId: 'bad-1' });
+  const throwing = { v: 1, type: 'exportFile', kind: 'svg', data: svg, requestId: 'bad-2' };
+  Object.defineProperty(throwing, 'scope', { enumerable: true, get() { throw new Error('hostile getter'); } });
+  fixture.panel.fire(throwing);
+  await helpers.waitFor(() => helpers.results(fixture.panel).length === 2, 'malformed exportFile requests were not answered');
+  assert.deepEqual(helpers.results(fixture.panel), [
+    { v: 1, type: 'actionResult', requestId: 'bad-1', action: 'exportFile', outcome: 'failed', message: 'the export request was malformed' },
+    { v: 1, type: 'actionResult', requestId: 'bad-2', action: 'exportFile', outcome: 'failed', message: 'the export request was malformed' }
+  ]);
+});
+
+test('a symlinked artifact watches its realpath as well as its lexical path', async (t) => {
+  const root = helpers.tempRoot('mlview-symlink-art-');
+  const target = path.join(root, 'real.mlview.json');
+  const alias = path.join(root, 'alias.mlview.json');
+  fs.writeFileSync(path.join(root, 'source.py'), 'fit()\n');
+  helpers.writeJson(target, helpers.workflow());
+  try {
+    fs.symlinkSync(target, alias);
+  } catch {
+    fs.rmSync(root, { recursive: true, force: true });
+    t.skip('symlinks are unavailable here');
+    return;
+  }
+  const fixture = await openFixture({ root, artifactName: 'unused.mlview.json', openPath: alias, files: { 'source.py': 'fit()\n' } });
+  assert.equal(helpers.shownRevision(fixture.panel), 'r1');
+  helpers.writeJson(target, helpers.workflow('source.py', { id: 'r2', parent: 'r1' }));
+  // The file watcher reports the canonical target path rather than the symlink path.
+  await helpers.diskEvent(fixture.panel, 'change', target);
+  assert.equal(helpers.shownRevision(fixture.panel), 'r2');
+});
+
+test('removing the owning folder in a multi-root workspace clears citations, stops watching, and shows the folder notice', async () => {
+  const rootA = helpers.tempRoot('mlview-multi-a-');
+  const rootB = helpers.tempRoot('mlview-multi-b-');
+  extra.push({ root: rootA }, { root: rootB });
+  fs.writeFileSync(path.join(rootB, 'source.py'), 'fit()\n');
+  const artifactB = path.join(rootB, 'run.mlview.json');
+  helpers.writeJson(artifactB, helpers.workflow());
+  vscode.__reset();
+  vscode.__setWorkspaceFolders([rootA, rootB]);
+  let validations = 0;
+  const validator = async (...args) => { validations++; return api.validateWorkflow(...args); };
+  const controller = new api.AuthoredDiagramController(helpers.context(), helpers.log(), validator);
+  extra.push({ controller });
+  controller.register();
+  await controller.open(vscode.Uri.file(artifactB));
+  const panel = vscode.__recorded.panels.at(-1);
+  panel.fire({ v: 1, type: 'ready' });
+  await helpers.tick();
+  assert.equal(validations, 1);
+  assert.ok((vscode.__recorded.contexts.get('mlview.citedFiles') || []).length > 0);
+  assert.equal(vscode.__recorded.watchers.length, 1);
+
+  // Remove folder B while keeping folder A open.
+  vscode.workspace.updateWorkspaceFolders(1, 1);
+  await helpers.waitFor(() => /MLView cannot draw this file/.test(panel.webview.html), 'panel did not transition to the folder notice');
+  assert.deepEqual(vscode.__recorded.contexts.get('mlview.citedFiles'), []);
+  assert.equal(vscode.__recorded.watchers.length, 0, 'watchers are disposed when no diagram remains in the workspace');
+  assert.equal(panel.webview.options.enableScripts, false);
+  await settle();
+  assert.equal(validations, 1, 'no validation runs against the removed folder');
+
+  // Re-adding folder B draws the diagram in the same tab again.
+  vscode.workspace.updateWorkspaceFolders(1, 0, { uri: vscode.Uri.file(rootB) });
+  await helpers.waitFor(() => /mountWorkflow/.test(panel.webview.html), 'panel did not redraw once the folder returned');
+  panel.fire({ v: 1, type: 'ready' });
+  await helpers.waitFor(() => helpers.shownRevision(panel) === 'r1', 'redrawn diagram did not post its workflow');
+  assert.ok((vscode.__recorded.contexts.get('mlview.citedFiles') || []).length > 0);
+});
+
+test('settle awaits an active initial load, and refineWorkflow settles pending disk changes before copying', async () => {
+  let releaseInitial;
+  let calls = 0;
+  const validator = async (...args) => {
+    calls++;
+    if (calls === 1) await new Promise((resolve) => { releaseInitial = resolve; });
+    return api.validateWorkflow(...args);
+  };
+  const root = helpers.tempRoot('mlview-settle-');
+  fs.writeFileSync(path.join(root, 'source.py'), 'fit()\n');
+  const artifact = path.join(root, 'run.mlview.json');
+  helpers.writeJson(artifact, helpers.verify(helpers.workflow(), { 'source.py': 'fit()\n' }));
+  vscode.__reset();
+  vscode.__setWorkspaceFolders([root]);
+  const controller = new api.AuthoredDiagramController(helpers.context(), helpers.log(), validator);
+  extra.push({ root, controller });
+  controller.register();
+
+  const panel = vscode.window.createWebviewPanel('mlview.diagram', 'run.mlview.json', { viewColumn: 1 }, {});
+  const token = new vscode.CancellationTokenSource().token;
+  const doc = controller.openCustomDocument(vscode.Uri.file(artifact));
+  controller.resolveCustomEditor(doc, panel, token);
+  await helpers.waitFor(() => typeof releaseInitial === 'function', 'initial load did not begin');
+  panel.fire({ v: 1, type: 'ready' });
+
+  // Reveal in Diagram runs while initial load is still in flight; settle() waits for it.
+  vscode.__setActiveEditor({ path: path.join(root, 'source.py'), viewColumn: 2, selection: [0, 0, 0, 0] });
+  vscode.__answerQuickPick(0);
+  let revealFinished = false;
+  const revealPromise = vscode.__recorded.commands.get('mlview.revealInDiagram')().then(() => { revealFinished = true; });
+  await helpers.sleep(20);
+  assert.equal(revealFinished, false, 'reveal waits for initial load to finish');
+  releaseInitial();
+  await revealPromise;
+  assert.ok(panel.posted.some((m) => m.type === 'reveal'), 'claim revealed once initial load settled');
+
+  // Edit source.py and trigger watcher, then request Refine before the 120ms debounce expires.
+  fs.writeFileSync(path.join(root, 'source.py'), 'changed()\n');
+  vscode.__fireWatcher('change', path.join(root, 'source.py'));
+  panel.fire({ v: 1, type: 'refineWorkflow', revisionId: 'r1', intent: 'explain', requestId: 'settle-ref' });
+  await helpers.waitFor(() => vscode.__recorded.clipboardWrites.length === 1, 'refinement prompt was not copied');
+  const data = helpers.promptData(vscode.__recorded.clipboardWrites[0]);
+  assert.deepEqual(data.changedOnDisk, ['source.py'], 'Refine settled pending freshness before copying');
+});
+
+test('open without matches skips QuickPick and informs the user, and escapes QuickPick labels with pickText', async () => {
+  const fixture = await openFixture({});
+  const originalFind = vscode.workspace.findFiles;
+  try {
+    vscode.__setActiveEditor(undefined);
+    vscode.__setTabGroups([]);
+    vscode.workspace.findFiles = async () => [];
+    const picksBefore = vscode.__recorded.quickPicks.length;
+    await fixture.controller.open();
+    assert.equal(vscode.__recorded.quickPicks.length, picksBefore, 'empty workspace does not show an empty QuickPick');
+    assert.equal(vscode.__recorded.messages.at(-1)[1], 'MLView: no *.mlview.json diagrams were found in the workspace.');
+
+    const tricky = path.join(fixture.root, '$(alert)a.mlview.json');
+    const second = path.join(fixture.root, 'b.mlview.json');
+    vscode.workspace.findFiles = async () => [vscode.Uri.file(tricky), vscode.Uri.file(second)];
+    await fixture.controller.open();
+    assert.equal(vscode.__recorded.quickPicks.length, picksBefore + 1);
+    assert.equal(vscode.__recorded.quickPicks.at(-1).items[0].label, '\\$(alert)a.mlview.json');
+    assert.ok(vscode.__recorded.quickPicks.at(-1).items[0].description.includes('\\$(alert)a.mlview.json'));
+  } finally {
+    vscode.workspace.findFiles = originalFind;
+  }
+});
+
+test('workspaceHintAction add reads workspaceFolders after flushing the registry', async () => {
+  const document = helpers.verify(helpers.workflow(), { 'source.py': 'fit()\n' });
+  const fixture = await openFixture({
+    raw: document,
+    files: { 'copy/source.py': 'fit()\n' },
+    artifactName: 'copy/run.mlview.json',
+    globalState: vscode.__memento({}, { delayMs: 30 })
+  });
+  assert.deepEqual(helpers.lastBanner(fixture.panel).codes, ['root-hint']);
+  const extraFolder = helpers.tempRoot('mlview-hint-extra-');
+  extra.push({ root: extraFolder });
+  const originalUpdate = vscode.workspace.updateWorkspaceFolders;
+  const calls = [];
+  vscode.workspace.updateWorkspaceFolders = (start, deleteCount, ...folders) => {
+    calls.push({ start, deleteCount, folders });
+    return true;
+  };
+  try {
+    // Trigger add, then mutate workspaceFolders while globalState flush is still pending.
+    fixture.panel.fire({ v: 1, type: 'workspaceHint', action: 'add' });
+    vscode.__setWorkspaceFolders([fixture.root, extraFolder]);
+    await helpers.waitFor(() => calls.length === 1, 'updateWorkspaceFolders was not called');
+    assert.equal(calls[0].start, 2, 'append index reflects workspaceFolders after flush');
+
+    // If the hinted folder is already present after flush, skip updateWorkspaceFolders.
+    fixture.panel.fire({ v: 1, type: 'workspaceHint', action: 'add' });
+    vscode.__setWorkspaceFolders([fixture.root, path.join(fixture.root, 'copy')]);
+    await helpers.sleep(60);
+    assert.equal(calls.length, 1, 'already-present folder is not appended a second time');
+  } finally {
+    vscode.workspace.updateWorkspaceFolders = originalUpdate;
+  }
+});
+
+test('restart recovery closes dead tabs on ENOENT, cleans up placeholders on openEditor failure, and stops when disposed', async () => {
+  const root = helpers.tempRoot('mlview-recover-');
+  fs.writeFileSync(path.join(root, 'source.py'), 'fit()\n');
+  const first = path.join(root, 'first.mlview.json');
+  const second = path.join(root, 'second.mlview.json');
+  helpers.writeJson(first, helpers.workflow());
+  helpers.writeJson(second, helpers.workflow());
+
+  const runRecovery = async (panels, groups, setupMocks) => {
+    vscode.__reset();
+    vscode.__setWorkspaceFolders([root]);
+    vscode.__setTabGroups(groups);
+    vscode.__setCloseEmptyGroups(true);
+    vscode.__setShownEditorsTabbed(true);
+    const state = vscode.__memento({ [api.OPEN_PANELS_KEY]: { 'mock-session': { at: Date.now(), panels } } });
+    const controller = new api.AuthoredDiagramController(helpers.context(state), helpers.log(), undefined, undefined, 20);
+    extra.push({ controller });
+    controller.register();
+    const restore = setupMocks ? setupMocks(controller) : () => {};
+    try {
+      return await controller.recoverAfterRestart();
+    } finally {
+      restore();
+    }
+  };
+
+  // 1. Deleted artifact (ENOENT from showTextDocument): closes dead custom-editor tab without stranding it.
+  {
+    const origShow = vscode.window.showTextDocument;
+    const opened = await runRecovery(
+      [{ artifact: first, title: 'first.mlview.json', column: 1, kind: 'editor' }],
+      [{ viewColumn: 1, tabs: [{ label: 'first.mlview.json', custom: first, isActive: true }] }],
+      () => {
+        vscode.window.showTextDocument = async () => {
+          const err = new Error('missing');
+          err.code = 'ENOENT';
+          throw err;
+        };
+        return () => { vscode.window.showTextDocument = origShow; };
+      }
+    );
+    assert.equal(opened, 0);
+    assert.equal(vscode.__recorded.closedTabs.length, 1, 'dead tab is closed on ENOENT');
+    assert.equal(vscode.__recorded.openWith.length, 0);
+  }
+
+  // 2. openEditor failure closes the temporary placeholder editor cleanly.
+  {
+    const origExec = vscode.commands.executeCommand;
+    const opened = await runRecovery(
+      [{ artifact: first, title: 'first.mlview.json', column: 1, kind: 'editor' }],
+      [{ viewColumn: 1, tabs: [{ label: 'first.mlview.json', custom: first, isActive: true }] }],
+      () => {
+        vscode.commands.executeCommand = async (id, ...args) => {
+          if (id === 'vscode.openWith') throw new Error('openWith failed');
+          return origExec(id, ...args);
+        };
+        return () => { vscode.commands.executeCommand = origExec; };
+      }
+    );
+    assert.equal(opened, 0);
+    assert.equal(vscode.__recorded.closedTabs.length, 2, 'dead tab and placeholder tab both close');
+    assert.equal(vscode.window.tabGroups.all[0].tabs.length, 0, 'no stray placeholder remains');
+  }
+
+  // 3. Disposing the controller mid-sweep stops replacing remaining dead tabs.
+  {
+    const origExec = vscode.commands.executeCommand;
+    let openWithCalls = 0;
+    const opened = await runRecovery(
+      [
+        { artifact: first, title: 'first.mlview.json', column: 1, kind: 'editor' },
+        { artifact: second, title: 'second.mlview.json', column: 2, kind: 'editor' }
+      ],
+      [
+        { viewColumn: 1, tabs: [{ label: 'first.mlview.json', custom: first, isActive: true }] },
+        { viewColumn: 2, tabs: [{ label: 'second.mlview.json', custom: second, isActive: true }] }
+      ],
+      (controller) => {
+        vscode.commands.executeCommand = async (id, ...args) => {
+          if (id === 'vscode.openWith') {
+            openWithCalls++;
+            controller.dispose();
+          }
+          return origExec(id, ...args);
+        };
+        return () => { vscode.commands.executeCommand = origExec; };
+      }
+    );
+    assert.equal(openWithCalls, 1, 'second dead tab is not opened after disposal');
+    assert.equal(opened, 1);
+  }
+
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('a ready handshake or newer disk event during apply never posts torn state or duplicate workflow frames', async () => {
+  const fsp = require('node:fs/promises');
+  const root = helpers.tempRoot('mlview-apply-race-');
+  extra.push({ root });
+  fs.writeFileSync(path.join(root, 'source.py'), 'fit()\n');
+  const artifact = path.join(root, 'run.mlview.json');
+  helpers.writeJson(artifact, helpers.workflow());
+  vscode.__reset();
+  vscode.__setWorkspaceFolders([root]);
+
+  let pauseResolvePaths = false;
+  let releaseApply;
+  let applyPaused;
+  const paused = new Promise((resolve) => { applyPaused = resolve; });
+  const origRealpath = fsp.realpath;
+  fsp.realpath = async function (target, ...rest) {
+    if (pauseResolvePaths && typeof target === 'string' && target === artifact) {
+      pauseResolvePaths = false;
+      applyPaused();
+      await new Promise((resolve) => { releaseApply = resolve; });
+    }
+    return origRealpath.call(this, target, ...rest);
+  };
+
+  const validator = async (...args) => {
+    const out = await api.validateWorkflow(...args);
+    // Pause right when apply() starts resolving dependency realpaths after validation.
+    pauseResolvePaths = true;
+    return out;
+  };
+  const controller = new api.AuthoredDiagramController(helpers.context(), helpers.log(), validator);
+  extra.push({ controller });
+  controller.register();
+
+  try {
+    const panel = vscode.window.createWebviewPanel('mlview.diagram', 'run.mlview.json', { viewColumn: 1 }, {});
+    const token = new vscode.CancellationTokenSource().token;
+    controller.resolveCustomEditor(controller.openCustomDocument(vscode.Uri.file(artifact)), panel, token);
+    await paused;
+
+    // ready arrives while apply() is paused before committing r1.
+    panel.fire({ v: 1, type: 'ready' });
+    await helpers.tick();
+    assert.deepEqual(panel.postedTypes(), ['init'], 'ready sees no half-committed workflow while apply is pending');
+
+    releaseApply();
+    await helpers.waitFor(() => helpers.workflows(panel).length === 1, 'workflow was not posted after apply resumed');
+    await settle();
+    assert.equal(helpers.workflows(panel).length, 1, 'no duplicate workflow frame is posted');
+
+    // Now start r2, pause inside apply(), and fire a newer disk change to r3 before r2 commits.
+    let releaseR2;
+    let r2Paused;
+    const pausedR2 = new Promise((resolve) => { r2Paused = resolve; });
+    fsp.realpath = async function (target, ...rest) {
+      if (pauseResolvePaths && typeof target === 'string' && target === artifact) {
+        pauseResolvePaths = false;
+        r2Paused();
+        await new Promise((resolve) => { releaseR2 = resolve; });
+      }
+      return origRealpath.call(this, target, ...rest);
+    };
+    helpers.writeJson(artifact, helpers.workflow('source.py', { id: 'r2', parent: 'r1' }));
+    vscode.__fireWatcher('change', artifact);
+    await pausedR2;
+
+    // Superseded by r3 while r2's apply() is suspended.
+    helpers.writeJson(artifact, helpers.workflow('source.py', { id: 'r3', parent: 'r2' }));
+    vscode.__fireWatcher('change', artifact);
+    fsp.realpath = origRealpath;
+    releaseR2();
+    await helpers.tick();
+    assert.equal(helpers.shownRevision(panel), 'r1', 'superseded r2 did not commit');
+    assert.deepEqual(helpers.lastBanner(panel).codes, ['checking'], 'checking banner stayed active for r3');
+
+    await helpers.waitFor(() => helpers.shownRevision(panel) === 'r3', 'r3 was not adopted');
+    assert.equal(helpers.workflows(panel).some((m) => m.document.revision.id === 'r2'), false, 'superseded r2 was never posted');
+  } finally {
+    fsp.realpath = origRealpath;
+  }
+});

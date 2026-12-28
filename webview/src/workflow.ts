@@ -71,16 +71,29 @@ export function normalizeWorkflow(document: WorkflowDocument): MLGraph {
     evidenceLocs: edge.evidence.map((id) => evidenceLoc(evidence, [id])).filter((loc) => !!loc.file),
     issueIds: edgeIssueIds.get(edge.id) || [],
   }));
+  const nodeStageById = new Map<string, { stage: string; order: number }>();
+  for (let i = 0; i < nodes.length; i++) {
+    if (!nodeStageById.has(nodes[i].id)) nodeStageById.set(nodes[i].id, { stage: nodes[i].stage, order: i });
+  }
   const issues: Issue[] = (document.findings || []).map((finding, position) => {
     const loc = evidenceLoc(evidence, finding.evidence);
     const related = (finding.evidence || []).map((id) => ({ item: evidence.get(id), role: 'Supporting evidence' }))
       .concat((finding.counterEvidence || []).map((id) => ({ item: evidence.get(id), role: 'Counter-evidence' })))
       .filter((x): x is { item: WorkflowEvidence; role: string } => !!x.item)
       .map(({ item, role }) => ({ ...evidenceLoc(evidence, [item.id]), role }));
+    let stage = '';
+    let bestOrder = Infinity;
+    for (const id of finding.nodeIds || []) {
+      const info = nodeStageById.get(id);
+      if (info && info.order < bestOrder) {
+        bestOrder = info.order;
+        stage = info.stage || '';
+      }
+    }
     return {
       id: finding.id, code: finding.id, short: findingLabel(position), severity: finding.severity, basis: finding.basis, title: finding.title,
       message: finding.message, fixHint: finding.suggestion || '', loc, relatedLocs: related,
-      nodeIds: finding.nodeIds || [], edgeIds: finding.edgeIds || [], stage: nodes.find((n) => finding.nodeIds.includes(n.id))?.stage || '',
+      nodeIds: finding.nodeIds || [], edgeIds: finding.edgeIds || [], stage,
     };
   });
   const nodesByStage = new Map<string, number>();
@@ -124,7 +137,7 @@ interface ComposerSnapshot {
   open: boolean;
   intent: string;
   custom: string;
-  focus: 'refine' | 'intent' | 'custom' | 'submit' | null;
+  focus: 'refine' | 'intent' | 'custom' | 'submit' | 'close' | null;
   selection: ComposerSelection;
 }
 
@@ -160,11 +173,12 @@ function captureComposer(root: HTMLElement): ComposerSnapshot | null {
   const intent = root.querySelector<HTMLSelectElement>('.mlv-workflow__intent');
   const custom = root.querySelector<HTMLInputElement>('.mlv-workflow__custom');
   const refine = root.querySelector<HTMLButtonElement>('.mlv-workflow__refine');
+  const close = root.querySelector<HTMLButtonElement>('.mlv-workflow__close');
   if (!panel || !composer || !intent || !custom) return null;
   const active = root.ownerDocument.activeElement;
   let focus: ComposerSnapshot['focus'] = null;
   if (active && active === refine) focus = 'refine';
-  else if (active && composer.contains(active)) focus = active === intent ? 'intent' : active === custom ? 'custom' : 'submit';
+  else if (active && composer.contains(active)) focus = active === intent ? 'intent' : active === custom ? 'custom' : active === close ? 'close' : 'submit';
   const kind = composer.getAttribute('data-selection-kind');
   const id = composer.getAttribute('data-selection-id');
   return {
@@ -308,6 +322,11 @@ export function decorateWorkflow(app: App, document: WorkflowDocument, restored?
   const custom = add(composer, el('input', 'mlv-input mlv-workflow__custom')) as HTMLInputElement;
   custom.type = 'text'; custom.maxLength = 500; custom.placeholder = 'What should the assistant refine?'; custom.setAttribute('aria-label', 'Custom refinement intent'); custom.hidden = true;
   const submit = add(composer, el('button', 'mlv-btn', 'Copy prompt')) as HTMLButtonElement; submit.type = 'submit';
+  const close = add(composer, el('button', 'mlv-btn mlv-workflow__close', '×')) as HTMLButtonElement;
+  close.type = 'button';
+  close.setAttribute('aria-label', 'Close refinement');
+  close.title = 'Close refinement';
+  on(close, 'click', () => closeComposer(app, true));
   // Why the host did not copy the prompt, when it did not.
   const status = add(composer, el('span', 'mlv-workflow__status'));
   status.setAttribute('role', 'status');
@@ -390,6 +409,7 @@ export function decorateWorkflow(app: App, document: WorkflowDocument, restored?
     else if (prior.focus === 'intent' && !composer.hidden) intent.focus();
     else if (prior.focus === 'custom' && !composer.hidden && !custom.hidden) custom.focus();
     else if (prior.focus === 'submit' && !composer.hidden) submit.focus();
+    else if (prior.focus === 'close' && !composer.hidden) close.focus();
   }
 }
 

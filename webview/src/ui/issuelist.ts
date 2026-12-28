@@ -248,6 +248,18 @@ function issueDetail(issue: Issue, s: IssueListState, cb: IssueListCallbacks): H
     actions.appendChild(primary);
   }
   for (const rel of issue.relatedLocs || []) {
+    if (
+      issue.loc.file &&
+      rel.role === 'Supporting evidence' &&
+      (rel.evidenceId && issue.loc.evidenceId
+        ? rel.evidenceId === issue.loc.evidenceId
+        : rel.file === issue.loc.file &&
+          rel.line === issue.loc.line &&
+          rel.endLine === issue.loc.endLine &&
+          rel.cell === issue.loc.cell)
+    ) {
+      continue;
+    }
     const label = 'Go to ' + (rel.message || rel.role.replace(/_/g, ' ')) + ' — ' + fileLine(rel);
     const b = button('mlv-btn', label);
     wireOpenControl(b, rel, cb.onOpen, s.staleReason ? s.staleReason(rel.file) : undefined);

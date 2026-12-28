@@ -113,11 +113,19 @@ export function fileLine(loc: LocLike): string {
 export function locSpan(cls: string, loc: LocLike, tag: 'span' | 'div' = 'span'): HTMLElement {
   const span = el(tag, cls + (cls ? ' ' : '') + 'mlv-loc');
   const parts = locParts(loc);
-  // Two children, not one string: `.mlv-loc__file` is the shrinkable half and
-  // `.mlv-loc__at` is not, so a card too narrow for the whole label loses the
-  // directory rather than the cell number (or, on a `.py` path, the line). The
-  // element's textContent is still exactly `locLabel(loc)`.
-  add(span, el('span', 'mlv-loc__file', parts.head));
+  // Two halves: `.mlv-loc__file` is the shrinkable half and `.mlv-loc__at` is
+  // not, and a path with directories splits into directory and filename so a
+  // card too narrow for the whole label sheds the directory prefix before the
+  // filename, cell number, or line. The element's textContent is still exactly
+  // `locLabel(loc)`.
+  const slash = parts.head.lastIndexOf('/');
+  if (slash > 0) {
+    const file = add(span, el('span', 'mlv-loc__file mlv-loc__file--split'));
+    add(file, el('span', 'mlv-loc__dir', parts.head.slice(0, slash + 1)));
+    add(file, el('span', 'mlv-loc__base', parts.head.slice(slash + 1)));
+  } else {
+    add(span, el('span', 'mlv-loc__file', parts.head));
+  }
   add(span, el('span', 'mlv-loc__at', parts.tail));
   const authored = authoredCell(loc);
   if (authored) {

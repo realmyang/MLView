@@ -327,6 +327,28 @@ body.vscode-using-screen-reader .mlv-root *::after {
   min-width: 0;
 }
 
+.mlv-loc__file--split {
+  display: inline-flex;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.mlv-loc__dir {
+  flex: 0 9999 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mlv-loc__base {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .mlv-loc__at {
   flex: 0 0 auto;
   white-space: pre;

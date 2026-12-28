@@ -15,6 +15,7 @@
   cursor: pointer;
   text-align: left;
   padding: 0;
+  contain: layout style;
   transition: box-shadow var(--mlv-dur-1) var(--mlv-ease), transform var(--mlv-dur-1) var(--mlv-ease);
 }
 
@@ -124,8 +125,18 @@
 .mlv-node:hover {
   box-shadow: var(--mlv-sh-2);
   border-color: var(--mlv-border-strong);
-  transform: translateY(-1px);
   z-index: 3;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .mlv-node:hover {
+    transform: translateY(-1px);
+  }
+}
+
+body.vscode-reduce-motion .mlv-node:hover,
+body.vscode-using-screen-reader .mlv-node:hover {
+  transform: none;
 }
 
 .mlv-node.is-selected {

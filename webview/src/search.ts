@@ -126,20 +126,23 @@ export function searchGraphDetailed(index: GraphIndex, query: string, limit = 40
   // an explicit `:line` that also RESOLVES, so every other query keeps its
   // ranked list unchanged.
   const pinned = locationPin(index, query);
+  let totalNodes = nodeHits.length;
   if (pinned) {
     const at = hits.findIndex((h) => h.kind === 'node' && h.id === pinned.id);
     if (at >= 0) hits.splice(at, 1);
+    else if (!nodeHits.some((s) => s.hit.id === pinned.id)) totalNodes += 1;
     hits.unshift(pinned);
     if (hits.length > limit) hits.length = limit;
   }
 
+  const total = totalNodes + issueHits.length;
   return {
     hits,
-    total: nodeHits.length + issueHits.length,
-    totalNodes: nodeHits.length,
+    total,
+    totalNodes,
     totalIssues: issueHits.length,
     limit,
-    truncated: nodeHits.length + issueHits.length > hits.length,
+    truncated: total > hits.length,
   };
 }
 
@@ -164,7 +167,7 @@ function locationPin(index: GraphIndex, query: string): SearchHit | null {
     kind: 'node',
     id: node.id,
     label: node.label || node.qualname,
-    meta: locLabel(node.loc),
+    meta: node.loc.file ? locLabel(node.loc) : '',
     stage: node.stage,
     location: { path: parsed.path, line: parsed.line, exact: match.contains },
   };

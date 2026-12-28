@@ -151,10 +151,16 @@ export function buildAppUi(app: App): void {
       app.doubleClick.arm(ev, () => app.select({ kind: 'node', id }, { center: true, reveal: true, open: true, fromList: 'outline' }));
     },
     onOpenNode: (id, focusEditor) => app.select({ kind: 'node', id }, { center: true, reveal: true, open: true, focusEditor, fromList: 'outline' }),
-    onSelectEdge: (id) => app.select({ kind: 'edge', id }, { reveal: true, fromList: 'outline' }),
+    onSelectEdge: (id) => {
+      app.expandEdgeAncestors(id);
+      app.select({ kind: 'edge', id }, { reveal: true, fromList: 'outline' });
+    },
     // The Selection pane's links to a cited step, a connection's ends, a finding.
     onShowNode: (id) => app.focusNode(id, { center: true, pulse: true }),
-    onShowEdge: (id) => app.select({ kind: 'edge', id }, { reveal: true }),
+    onShowEdge: (id) => {
+      app.expandEdgeAncestors(id);
+      app.select({ kind: 'edge', id }, { reveal: true });
+    },
     onShowIssue: (id) => app.focusIssue(id),
     onChallenge: () => openComposer(app, 'challenge'),
     onRefine: () => openComposer(app, null),
@@ -171,8 +177,10 @@ export function buildAppUi(app: App): void {
     // About's Changes links select the claim, as the Selection pane's links do.
     onShowChange: (kind, id) => {
       if (kind === 'node') app.focusNode(id, { center: true, pulse: true });
-      else if (kind === 'edge') app.select({ kind: 'edge', id }, { reveal: true });
-      else app.focusIssue(id);
+      else if (kind === 'edge') {
+        app.expandEdgeAncestors(id);
+        app.select({ kind: 'edge', id }, { reveal: true });
+      } else app.focusIssue(id);
     },
     // Walk the claims added or changed in this revision; the keyboard goes to the diagram.
     onReviewChanges: () => {

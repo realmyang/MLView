@@ -819,7 +819,7 @@
   outline: none;
 }
 
-.mlv-outline__item:focus > .mlv-outline__row {
+.mlv-outline__item:focus-visible > .mlv-outline__row {
   box-shadow: 0 0 0 2px var(--mlv-focus);
 }
 

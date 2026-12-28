@@ -34,7 +34,9 @@
   .mlv-statehost,
   .mlv-tooltip,
   .mlv-toasts,
-  .mlv-shortcuts {
+  .mlv-shortcuts,
+  .mlv-sheet,
+  .mlv-farcaps {
     display: none !important;
   }
 
@@ -59,11 +61,13 @@
     position: static !important;
     transform: none !important;
     transform-origin: 0 0 !important;
+    --mlv-z: 1 !important;
   }
 
   .mlv-canvas {
     background-image: none !important;
     cursor: auto !important;
+    --mlv-z: 1 !important;
   }
 
   /* The level of detail is a ZOOM decision, and print has just thrown the zoom
@@ -74,9 +78,12 @@
    * is neither picture. These restore every card line and the labels of data, control,
    * merged and back-edge connections; unlike `data-lod="full"`, they leave the labels of
    * state, loop and output connections hidden. */
-  .mlv-canvas[data-lod="compact"] .mlv-node__sub,
-  .mlv-canvas[data-lod="compact"] .mlv-node__loc {
+  .mlv-canvas[data-lod="compact"] .mlv-node__sub {
     display: block !important;
+  }
+
+  .mlv-canvas[data-lod="compact"] .mlv-node__loc {
+    display: flex !important;
   }
 
   /* Two lines of detail in place of the file:line row. */
@@ -151,6 +158,7 @@
   /* Nothing may animate on paper, and a charge caught mid-flight would print as
    * a stub over a cable. */
   .mlv-edge__flow,
+  .mlv-edge__charge,
   .mlv-flow-charge {
     display: none !important;
   }

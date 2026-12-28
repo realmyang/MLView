@@ -622,7 +622,8 @@ function quoteText(loc: Loc | RelatedLoc): HTMLElement {
 function appendFlow(parent: HTMLElement, node: MLNode, s: SelectionPaneState, cb: SelectionPaneCallbacks): void {
   const index = s.index;
   const incoming = index.inEdges.get(node.id) || [];
-  const outgoing = index.outEdges.get(node.id) || [];
+  // A self-edge appears in both lists; count and list it once under incoming.
+  const outgoing = (index.outEdges.get(node.id) || []).filter((edge) => edge.source !== edge.target);
   if (!incoming.length && !outgoing.length) return;
   const section = add(parent, el('section', 'mlv-insp__section mlv-insp__flow'));
   section.setAttribute('data-section', 'connections');
@@ -647,8 +648,7 @@ function appendFlow(parent: HTMLElement, node: MLNode, s: SelectionPaneState, cb
     add(li, el('span', basis ? 'mlv-insp__flow-basis' : '', basis + '.'));
   };
   for (const edge of incoming) sentence(edge, 'in');
-  // A self-edge is in both lists; say it once.
-  for (const edge of outgoing) if (edge.source !== edge.target) sentence(edge, 'out');
+  for (const edge of outgoing) sentence(edge, 'out');
 }
 
 /** The steps a group contains (its direct members), each a link that selects it. */
