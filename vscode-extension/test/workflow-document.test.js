@@ -415,14 +415,14 @@ test('a JSON object with a non-function toString member is an issue, never a thr
 });
 
 test('workflow validator contains files when the workspace root is a filesystem root', async () => {
-  const dir = fs.realpathSync(fixture('mlview-fsroot-'));
+  const dir = await fs.promises.realpath(fixture('mlview-fsroot-'));
   const file = path.join(dir, 'pipeline.py');
   fs.writeFileSync(file, 'fit()\n');
   const fsRoot = path.parse(file).root;
   const rel = path.relative(fsRoot, file).split(path.sep).join('/');
   const result = await validateWorkflow(document(rel), fsRoot);
   assert.deepEqual(result.issues, []);
-  assert.deepEqual(result.value.files, [file]);
+  assert.deepEqual(result.value.files, [await fs.promises.realpath(file)]);
 });
 
 test('workflow validator caps cited notebook JSON nesting depth at 500 levels', async () => {

@@ -1353,7 +1353,7 @@ class AuthoredPanel implements vscode.Disposable, RevealPanel {
                 relSet.add(rel);
         const dirtyCheckVersion = ++this.dirtyVersion;
         const needRetainedHint = !!priorValid && (!candidateValid || (!!this.rootHint && path.resolve(this.rootHint.root) !== path.resolve(root)));
-        const [{ artifactReal, relReals }, openDirty, candidateHint, retainedHint] = await Promise.all([
+        const [{ rootReal, artifactReal, relReals }, openDirty, candidateHint, retainedHint] = await Promise.all([
             this.resolvePaths(root, [...relSet]),
             this.openDirtyIds(),
             candidateValid ? this.computeRootHintFor(candidateValid, root) : Promise.resolve(undefined),
@@ -1396,7 +1396,7 @@ class AuthoredPanel implements vscode.Disposable, RevealPanel {
             else if (!priorValid)
                 this.rootHint = undefined;
         }
-        this.rebuildDependencies(root, artifactReal, relReals, candidateTracked, candidateFiles);
+        this.rebuildDependencies(root, rootReal, artifactReal, relReals, candidateTracked, candidateFiles);
         this.dirty = this.matchDirty(openDirty);
         if (this.dirtyVersion !== dirtyCheckVersion)
             this.bufferChanged();
@@ -1628,8 +1628,9 @@ class AuthoredPanel implements vscode.Disposable, RevealPanel {
         this.lastPostedBanner = message;
         this.post({ v: 1, type: 'workflowError', message, retained: this.lineage.displayed !== null, codes });
     }
-    private async resolvePaths(root: string, rels: readonly string[]): Promise<{ artifactReal: string | undefined; relReals: Map<string, string | undefined> }> {
-        const [artifactReal, entries] = await Promise.all([
+    private async resolvePaths(root: string, rels: readonly string[]): Promise<{ rootReal: string | undefined; artifactReal: string | undefined; relReals: Map<string, string | undefined> }> {
+        const [rootReal, artifactReal, entries] = await Promise.all([
+            fs.realpath(root).catch(() => undefined),
             fs.realpath(this.artifact.fsPath).catch(() => undefined),
             Promise.all(rels.map(async (rel): Promise<[string, string | undefined]> => {
                 try {
@@ -1640,10 +1641,11 @@ class AuthoredPanel implements vscode.Disposable, RevealPanel {
                 }
             }))
         ]);
-        return { artifactReal, relReals: new Map(entries) };
+        return { rootReal, artifactReal, relReals: new Map(entries) };
     }
     private rebuildDependencies(
         root: string,
+        rootReal: string | undefined,
         artifactReal: string | undefined,
         relReals: ReadonlyMap<string, string | undefined>,
         candidateTracked: readonly string[],
@@ -1652,8 +1654,14 @@ class AuthoredPanel implements vscode.Disposable, RevealPanel {
         const deps = new DependencySet();
         const realToRel = new Map<string, string>();
         deps.addPath(this.artifact.fsPath);
-        if (artifactReal)
+        if (artifactReal) {
             deps.addPath(artifactReal);
+            if (rootReal) {
+                const rel = path.relative(rootReal, artifactReal);
+                if (rel && rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel))
+                    deps.addPath(path.resolve(root, rel));
+            }
+        }
         if (this.lastValid) {
             for (const rel of trackedFiles(this.lastValid.document)) {
                 const abs = path.resolve(root, rel);

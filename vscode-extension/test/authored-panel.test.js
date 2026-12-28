@@ -809,24 +809,47 @@ test('malformed or throwing exportFile payloads always answer requestId as faile
 });
 
 test('a symlinked artifact watches its realpath as well as its lexical path', async (t) => {
-  const root = helpers.tempRoot('mlview-symlink-art-');
-  const target = path.join(root, 'real.mlview.json');
-  const alias = path.join(root, 'alias.mlview.json');
-  fs.writeFileSync(path.join(root, 'source.py'), 'fit()\n');
+  const parent = helpers.tempRoot('mlview-symlink-art-');
+  const realWs = path.join(parent, 'real-ws');
+  const linkWs = path.join(parent, 'link-ws');
+  fs.mkdirSync(realWs);
+  const target = path.join(realWs, 'real.mlview.json');
+  const alias = path.join(realWs, 'alias.mlview.json');
+  fs.writeFileSync(path.join(realWs, 'source.py'), 'fit()\n');
   helpers.writeJson(target, helpers.workflow());
   try {
     fs.symlinkSync(target, alias);
+    fs.symlinkSync(realWs, linkWs, 'dir');
   } catch {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(parent, { recursive: true, force: true });
     t.skip('symlinks are unavailable here');
     return;
   }
-  const fixture = await openFixture({ root, artifactName: 'unused.mlview.json', openPath: alias, files: { 'source.py': 'fit()\n' } });
+  const fixture = await openFixture({
+    root: realWs,
+    folder: linkWs,
+    artifactName: 'unused.mlview.json',
+    openPath: path.join(linkWs, 'alias.mlview.json'),
+    files: { 'source.py': 'fit()\n' }
+  });
+  extra.push({ root: parent });
   assert.equal(helpers.shownRevision(fixture.panel), 'r1');
+
+  // Workspace watcher spelling of the symlink target under the opened workspace folder.
   helpers.writeJson(target, helpers.workflow('source.py', { id: 'r2', parent: 'r1' }));
-  // The file watcher reports the canonical target path rather than the symlink path.
-  await helpers.diskEvent(fixture.panel, 'change', target);
+  await helpers.diskEvent(fixture.panel, 'change', path.join(linkWs, 'real.mlview.json'));
   assert.equal(helpers.shownRevision(fixture.panel), 'r2');
+
+  // Canonical realpath spelling of the target (expands symlinks and Windows 8.3 short names).
+  const canonicalTarget = await fs.promises.realpath(target);
+  helpers.writeJson(target, helpers.workflow('source.py', { id: 'r3', parent: 'r2' }));
+  await helpers.diskEvent(fixture.panel, 'change', canonicalTarget);
+  assert.equal(helpers.shownRevision(fixture.panel), 'r3');
+
+  // Lexical symlink path itself.
+  helpers.writeJson(target, helpers.workflow('source.py', { id: 'r4', parent: 'r3' }));
+  await helpers.diskEvent(fixture.panel, 'change', path.join(linkWs, 'alias.mlview.json'));
+  assert.equal(helpers.shownRevision(fixture.panel), 'r4');
 });
 
 test('removing the owning folder in a multi-root workspace clears citations, stops watching, and shows the folder notice', async () => {
