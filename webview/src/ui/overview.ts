@@ -314,8 +314,13 @@ export class PhaseOverview {
     else if (key === 'Home') this.focusBlock(0);
     else if (key === 'End') this.focusBlock(n - 1);
     else if (key === 'Enter' || key === ' ') {
-      const phase = this.input && this.input.phases[this.active];
-      if (phase) this.cb.go(phase.id, true);
+      const target = ev.target as HTMLElement | null;
+      if (target && typeof target.closest === 'function' && target.closest('.mlv-overview__back')) {
+        this.cb.back();
+      } else {
+        const phase = this.input && this.input.phases[this.active];
+        if (phase) this.cb.go(phase.id, true);
+      }
     } else handled = false;
     if (!handled) return;
     // Marked handled, and kept from the canvas's own keys under the overlay (the arrows would move

@@ -151,6 +151,25 @@ class ContentsTests(ScratchRoot):
             self.skipTest(f"this platform cannot create a symbolic link: {error}")
         self.assertEqual(["unexpected plugin file: claude-plugin/linked"], verify.check_contents(self.root))
 
+    def test_directory_link_is_reported_without_descending(self):
+        linked = self.root / "claude-plugin/linked"
+        linked.mkdir()
+        (linked / "inside.txt").write_text("nested\n", encoding="utf-8")
+        with mock.patch.object(verify, "is_link", side_effect=lambda p: p == linked):
+            self.assertEqual(["unexpected plugin file: claude-plugin/linked"], verify.check_contents(self.root))
+
+    @unittest.skipUnless(os.name == "nt", "NTFS directory junctions are Windows-only")
+    def test_windows_junction_is_reported_as_a_plugin_file(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "inside.txt").write_text("nested\n", encoding="utf-8")
+        junction = self.root / "claude-plugin/linked"
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(junction), str(outside)], check=True, capture_output=True)
+        try:
+            self.assertEqual(["unexpected plugin file: claude-plugin/linked"], verify.check_contents(self.root))
+        finally:
+            os.rmdir(junction)
+
     def test_extra_contribution_is_reported(self):
         problems = self.contribute(lambda contributes: contributes.update(keybindings=[{"command": "mlview.revealInDiagram", "key": "f9"}]))
         self.assertEqual(["unexpected extension contribution: keybindings"], problems)

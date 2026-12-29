@@ -11,8 +11,8 @@ import { restoreFocus, trapTab } from './focustrap.js';
 
 export class ShortcutSheet {
   readonly root: HTMLElement;
+  readonly panel: HTMLElement;
   private closeBtn: HTMLButtonElement;
-  private panel: HTMLElement;
   /** What had the focus when the sheet opened; it gets it back on close. */
   private opener: HTMLElement | null = null;
 
@@ -24,6 +24,7 @@ export class ShortcutSheet {
 
     const panel = add(this.root, el('div', 'mlv-sheet__panel'));
     this.panel = panel;
+    panel.tabIndex = -1;
     panel.setAttribute('role', 'dialog');
     panel.setAttribute('aria-modal', 'true');
     panel.setAttribute('aria-label', 'Keyboard shortcuts');
@@ -41,6 +42,12 @@ export class ShortcutSheet {
     on(this.root, 'keydown', (ev: KeyboardEvent) => {
       if (trapTab(this.panel, ev)) {
         ev.stopPropagation();
+        return;
+      }
+      if (ev.key === '?' && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        onClose();
         return;
       }
       if (ev.key !== 'Escape') return;

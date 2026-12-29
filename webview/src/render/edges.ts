@@ -57,7 +57,7 @@ export function normalizeEdgeKind(kind: string | undefined): string {
   const raw = String(kind || '').trim();
   if (!raw) return 'unknown';
   const key = raw.toLowerCase().replace(/[\s_-]+/g, ' ');
-  return EDGE_SYNONYMS[key] || raw;
+  return Object.prototype.hasOwnProperty.call(EDGE_SYNONYMS, key) ? EDGE_SYNONYMS[key] : raw;
 }
 
 /** What a reader is told an edge's kind is: never the adapter's `unknown`. */
@@ -228,7 +228,8 @@ export function buildEdge(v: EdgeVisual): SVGElement {
     g.setAttribute('data-sev', v.severity);
     g.classList.add('has-issue');
   }
-  if (v.stale) {
+  const stale = !!v.stale || !!v.staleElsewhere;
+  if (stale) {
     g.classList.add('is-stale');
     g.setAttribute('data-stale', '1');
   }
@@ -236,7 +237,7 @@ export function buildEdge(v: EdgeVisual): SVGElement {
   hit.setAttribute('tabindex', '-1');
   hit.setAttribute('role', 'button');
   const staleText = v.staleElsewhere ? ' Its evidence cites a file in another folder.' : ' Its evidence cites a changed or missing file.';
-  hit.setAttribute('aria-label', edgeAria(r, v.sourceLabel, v.targetLabel, v.basis) + (v.stale ? staleText : ''));
+  hit.setAttribute('aria-label', edgeAria(r, v.sourceLabel, v.targetLabel, v.basis) + (stale ? staleText : ''));
   g.appendChild(hit);
 
   const path = svg('path', { class: 'mlv-edge__path', d: r.d });
@@ -295,7 +296,7 @@ export function buildEdge(v: EdgeVisual): SVGElement {
   // occupied by a severity glyph or a loop chevron — a number drawn on top of a
   // severity marker is two facts and one readable glyph.
   if (weighted) g.appendChild(weightBadge(weight, mark, r.midAngle, !!v.severity || r.back));
-  if (v.stale) g.appendChild(staleEdgeMark(mark, !!v.severity || r.back || weighted));
+  if (stale) g.appendChild(staleEdgeMark(mark, !!v.severity || r.back || weighted, !!v.staleElsewhere));
   return g;
 }
 
@@ -303,14 +304,16 @@ export function buildEdge(v: EdgeVisual): SVGElement {
  * The stale mark on a cable, beside the severity marker when there is one. A warning
  * shape on a disc, with a title that says what it means.
  */
-function staleEdgeMark(at: Point, occupied: boolean): SVGElement {
+function staleEdgeMark(at: Point, occupied: boolean, elsewhere: boolean): SVGElement {
   const x = at.x + (occupied ? EDGE_MARKER_R + 10 : 0);
   const g = svg('g', { class: 'mlv-edge__stale', transform: 'translate(' + round(x) + ',' + round(at.y) + ')' });
   g.setAttribute('data-stale', '1');
   g.appendChild(svg('circle', { class: 'mlv-edge__stalebg', r: 7.5 }));
   g.appendChild(svg('path', { class: 'mlv-edge__staleicon', d: 'M0 -4.6 4.9 3.9H-4.9ZM0 -1.5v2.6M0 2.7v.1', fill: 'none' }));
   const title = svg('title');
-  title.textContent = 'This connection cites a file that changed or is missing since publishing. Its jumps are blocked.';
+  title.textContent = elsewhere
+    ? 'This connection cites a file in another folder. Its jumps are blocked; the notice above says which folder to add.'
+    : 'This connection cites a file that changed or is missing since publishing. Its jumps are blocked.';
   g.appendChild(title);
   return g;
 }

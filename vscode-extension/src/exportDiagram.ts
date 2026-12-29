@@ -46,7 +46,7 @@ export function parseExportFileMessage(raw: unknown): ExportFileMessage | undefi
   if (value.kind !== 'svg' && value.kind !== 'png') return undefined;
   if (typeof value.data !== 'string' || value.data.length > MAX_EXPORT_BASE64_LENGTH) return undefined;
   if (value.suggestedName !== undefined && typeof value.suggestedName !== 'string') return undefined;
-  if (value.scope !== undefined && !['all', 'view', 'scope'].includes(String(value.scope))) return undefined;
+  if (value.scope !== undefined && (typeof value.scope !== 'string' || !['all', 'view', 'scope'].includes(value.scope))) return undefined;
   if (value.requestId !== undefined && typeof value.requestId !== 'string') return undefined;
   return value as unknown as ExportFileMessage;
 }
@@ -85,7 +85,8 @@ export function decodeExportPayload(kind: ExportKind, data: string): DecodeResul
   if (!/^[A-Za-z0-9+/]+={0,2}$/.test(data) || data.length % 4 !== 0) {
     return { ok: false, reason: 'not-base64' };
   }
-  if (Math.floor((data.length / 4) * 3) > MAX_EXPORT_BYTES) {
+  const pad = data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0;
+  if ((data.length / 4) * 3 - pad > MAX_EXPORT_BYTES) {
     return { ok: false, reason: 'too-large' };
   }
   const buffer = Buffer.from(data, 'base64');
@@ -98,7 +99,7 @@ export function decodeExportPayload(kind: ExportKind, data: string): DecodeResul
   if (!looksLike(kind, buffer)) {
     return { ok: false, reason: 'wrong-format' };
   }
-  return { ok: true, bytes: new Uint8Array(buffer) };
+  return { ok: true, bytes: new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength) };
 }
 
 function looksLike(kind: ExportKind, buffer: Buffer): boolean {
@@ -199,18 +200,22 @@ export async function saveExportedFile(
     `wrote ${decoded.bytes.length} bytes of ${msg.kind.toUpperCase()} to ${target.fsPath}`
   );
   const scopeNote = msg.scope ? ` (${SCOPE_LABEL[msg.scope]})` : '';
-  void vscode.window
-    .showInformationMessage(
+  void Promise.resolve(
+    vscode.window.showInformationMessage(
       `MLView diagram exported to ${target.fsPath}${scopeNote}`,
       'Open',
       'Copy Path'
     )
+  )
     .then(async (choice) => {
       if (choice === 'Open') {
         await vscode.env.openExternal(target);
       } else if (choice === 'Copy Path') {
         await vscode.env.clipboard.writeText(target.fsPath);
       }
+    })
+    .catch((err: unknown) => {
+      deps.log.warn(`could not complete export action: ${err instanceof Error ? err.message : String(err)}`);
     });
   return { outcome: 'done', name: path.basename(target.fsPath) };
 }

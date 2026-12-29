@@ -61,16 +61,34 @@ export interface OutlineState {
 
 const TREEITEM = '[role="treeitem"]';
 
+interface OutlineTreeModel {
+  allItems: HTMLElement[];
+  byNodeId: Map<string, HTMLElement>;
+  parentMap: WeakMap<HTMLElement, HTMLElement>;
+  firstChildMap: WeakMap<HTMLElement, HTMLElement>;
+}
+
 export function renderOutlineTree(panel: HTMLElement, s: OutlineState, cb: OutlineCallbacks): HTMLElement {
   const tree = add(panel, el('ul', 'mlv-outline'));
   tree.setAttribute('role', 'tree');
   tree.setAttribute('aria-label', 'Pipeline outline');
+  const model: OutlineTreeModel = {
+    allItems: [],
+    byNodeId: new Map(),
+    parentMap: new WeakMap(),
+    firstChildMap: new WeakMap(),
+  };
 
-  for (const lane of s.index.lanes) {
+  for (let laneIdx = 0; laneIdx < s.index.lanes.length; laneIdx++) {
+    const lane = s.index.lanes[laneIdx];
     const item = add(tree, el('li', 'mlv-outline__item'));
     item.setAttribute('role', 'treeitem');
     item.setAttribute('data-outline-lane', lane.id);
+    item.setAttribute('aria-level', '1');
+    item.setAttribute('aria-posinset', String(laneIdx + 1));
+    item.setAttribute('aria-setsize', String(s.index.lanes.length));
     item.tabIndex = -1;
+    model.allItems.push(item);
     const row = add(item, el('div', 'mlv-outline__row mlv-outline__row--lane'));
     // Numbered as the canvas lane and the Selection pane number it.
     add(row, el('span', 'mlv-outline__label', (s.index.phaseIndexOf(lane.id) + 1) + ' · ' + (lane.label || lane.id)));
@@ -86,14 +104,13 @@ export function renderOutlineTree(panel: HTMLElement, s: OutlineState, cb: Outli
     }
     on(row, 'click', () => cb.onSelectLane(lane.id));
     const kids = s.index.roots(lane.id);
-    item.setAttribute('aria-expanded', kids.length ? 'true' : 'false');
-    if (kids.length) item.appendChild(branch(kids, s, cb));
+    if (kids.length) appendBranch(tree, kids, item, s, cb, model);
   }
 
   renderRelationships(panel, s, cb);
 
-  wireTree(tree, cb);
-  setRoving(tree, preferredFocus(tree, s.selectedNodeId));
+  wireTree(tree, model, cb);
+  setRoving(model, preferredFocus(model, s.selectedNodeId));
   return tree;
 }
 
@@ -179,16 +196,40 @@ function renderRelationships(panel: HTMLElement, s: OutlineState, cb: OutlineCal
   show(initial);
 }
 
-/** One `role="group"` level of the drawn hierarchy. */
-function branch(ids: string[], s: OutlineState, cb: OutlineCallbacks): HTMLElement {
-  const ul = el('ul');
-  ul.setAttribute('role', 'group');
-  for (const id of ids) {
+/**
+ * Flat WAI-ARIA tree rows for a phase's drawn hierarchy, built iteratively in DFS pre-order so
+ * deep parent chains never build deeply nested DOM trees or overflow stack limits.
+ */
+function appendBranch(
+  tree: HTMLElement,
+  rootIds: string[],
+  laneItem: HTMLElement,
+  s: OutlineState,
+  cb: OutlineCallbacks,
+  model: OutlineTreeModel,
+): void {
+  const stack: Array<{ ids: string[]; index: number; depth: number; parentEl: HTMLElement; hiddenByAncestor: boolean }> = [
+    { ids: rootIds, index: 0, depth: 1, parentEl: laneItem, hiddenByAncestor: false },
+  ];
+  while (stack.length > 0) {
+    const frame = stack[stack.length - 1];
+    if (frame.index >= frame.ids.length) {
+      stack.pop();
+      continue;
+    }
+    const pos = frame.index + 1;
+    const id = frame.ids[frame.index++];
     const node = s.index.nodeById.get(id);
     if (!node) continue;
-    const item = add(ul, el('li', 'mlv-outline__item'));
+
+    const item = add(tree, el('li', 'mlv-outline__item'));
     item.setAttribute('role', 'treeitem');
     item.setAttribute('data-outline-id', id);
+    item.setAttribute('aria-level', String(frame.depth + 1));
+    item.setAttribute('aria-posinset', String(pos));
+    item.setAttribute('aria-setsize', String(frame.ids.length));
+    item.style.setProperty('--mlv-outline-depth', String(Math.min(frame.depth, 8)));
+    if (frame.hiddenByAncestor) item.hidden = true;
     item.tabIndex = -1;
 
     // The DRAWN children, matching the canvas and every other consumer.
@@ -221,13 +262,21 @@ function branch(ids: string[], s: OutlineState, cb: OutlineCallbacks): HTMLEleme
     if (glyph) row.appendChild(glyph);
     on(row, 'click', (ev: MouseEvent) => cb.onSelectNode(id, ev));
 
+    model.allItems.push(item);
+    model.byNodeId.set(id, item);
+    model.parentMap.set(item, frame.parentEl);
+    if (!model.firstChildMap.has(frame.parentEl)) model.firstChildMap.set(frame.parentEl, item);
+
     if (kids.length) {
-      const sub = branch(kids, s, cb);
-      sub.hidden = collapsed;
-      item.appendChild(sub);
+      stack.push({
+        ids: kids,
+        index: 0,
+        depth: frame.depth + 1,
+        parentEl: item,
+        hiddenByAncestor: frame.hiddenByAncestor || collapsed,
+      });
     }
   }
-  return ul;
 }
 
 /** The visible "new" or "changed" tag of a row; the row's name says it in words. */
@@ -247,53 +296,37 @@ function severityFor(s: OutlineState, id: string): SVGElement | null {
 /* ── The tree's keyboard model ───────────────────────────────────────────── */
 
 /** Treeitems the user can actually reach: nothing inside a collapsed group. */
-function visibleItems(tree: HTMLElement): HTMLElement[] {
-  const all = Array.prototype.slice.call(tree.querySelectorAll(TREEITEM)) as HTMLElement[];
-  return all.filter((item) => {
-    let cur: HTMLElement | null = item.parentElement;
-    while (cur && cur !== tree) {
-      if (cur.hidden) return false;
-      cur = cur.parentElement;
-    }
-    return true;
-  });
+function visibleItems(model: OutlineTreeModel): HTMLElement[] {
+  return model.allItems.filter((item) => !item.hidden);
 }
 
 /** Exactly one treeitem is in the tab order (ARIA roving tabindex). */
-function setRoving(tree: HTMLElement, active: HTMLElement | null): void {
-  const items = visibleItems(tree);
+function setRoving(model: OutlineTreeModel, active: HTMLElement | null): void {
+  const items = visibleItems(model);
   const target = active && items.indexOf(active) >= 0 ? active : items[0] || null;
   for (const item of items) item.tabIndex = item === target ? 0 : -1;
 }
 
-function preferredFocus(tree: HTMLElement, selectedNodeId: string | null): HTMLElement | null {
+function preferredFocus(model: OutlineTreeModel, selectedNodeId: string | null): HTMLElement | null {
   if (!selectedNodeId) return null;
-  const items = visibleItems(tree);
-  for (const item of items) {
-    if (item.getAttribute('data-outline-id') === selectedNodeId) return item;
-  }
-  return null;
+  const item = model.byNodeId.get(selectedNodeId) || null;
+  return item && !item.hidden ? item : null;
 }
 
-function focusItem(tree: HTMLElement, item: HTMLElement | null | undefined): void {
+function focusItem(model: OutlineTreeModel, item: HTMLElement | null | undefined): void {
   if (!item) return;
-  setRoving(tree, item);
+  setRoving(model, item);
   item.focus();
 }
 
-function parentItem(tree: HTMLElement, item: HTMLElement): HTMLElement | null {
-  let cur: HTMLElement | null = item.parentElement;
-  while (cur && cur !== tree) {
-    if (cur.getAttribute('role') === 'treeitem') return cur;
-    cur = cur.parentElement;
-  }
-  return null;
+function parentItem(model: OutlineTreeModel, item: HTMLElement): HTMLElement | null {
+  const parent = model.parentMap.get(item) || null;
+  return parent && !parent.hidden ? parent : null;
 }
 
-function firstChildItem(item: HTMLElement): HTMLElement | null {
-  const group = item.querySelector('[role="group"]') as HTMLElement | null;
-  if (!group || group.hidden) return null;
-  return group.querySelector(TREEITEM) as HTMLElement | null;
+function firstChildItem(model: OutlineTreeModel, item: HTMLElement): HTMLElement | null {
+  const child = model.firstChildMap.get(item) || null;
+  return child && !child.hidden ? child : null;
 }
 
 function activate(item: HTMLElement, cb: OutlineCallbacks): void {
@@ -311,13 +344,13 @@ function labelOf(item: HTMLElement): string {
   return (label ? label.textContent || '' : '').toLowerCase();
 }
 
-function wireTree(tree: HTMLElement, cb: OutlineCallbacks): void {
+function wireTree(tree: HTMLElement, model: OutlineTreeModel, cb: OutlineCallbacks): void {
   on(tree, 'keydown', (ev: KeyboardEvent) => {
     const target = ev.target as HTMLElement | null;
     if (!target || typeof target.closest !== 'function') return;
     const item = target.closest(TREEITEM) as HTMLElement | null;
     if (!item || !tree.contains(item)) return;
-    const items = visibleItems(tree);
+    const items = visibleItems(model);
     const at = items.indexOf(item);
     if (at < 0) return;
     const expanded = item.getAttribute('aria-expanded');
@@ -326,29 +359,29 @@ function wireTree(tree: HTMLElement, cb: OutlineCallbacks): void {
     switch (ev.key) {
       case 'ArrowDown':
         ev.preventDefault();
-        focusItem(tree, items[Math.min(items.length - 1, at + 1)]);
+        focusItem(model, items[Math.min(items.length - 1, at + 1)]);
         return;
       case 'ArrowUp':
         ev.preventDefault();
-        focusItem(tree, items[Math.max(0, at - 1)]);
+        focusItem(model, items[Math.max(0, at - 1)]);
         return;
       case 'Home':
         ev.preventDefault();
-        focusItem(tree, items[0]);
+        focusItem(model, items[0]);
         return;
       case 'End':
         ev.preventDefault();
-        focusItem(tree, items[items.length - 1]);
+        focusItem(model, items[items.length - 1]);
         return;
       case 'ArrowRight':
         ev.preventDefault();
         if (expanded === 'false' && nodeId) cb.onToggleCollapse(nodeId);
-        else if (expanded === 'true') focusItem(tree, firstChildItem(item));
+        else if (expanded === 'true' || !nodeId) focusItem(model, firstChildItem(model, item));
         return;
       case 'ArrowLeft':
         ev.preventDefault();
         if (expanded === 'true' && nodeId) cb.onToggleCollapse(nodeId);
-        else focusItem(tree, parentItem(tree, item));
+        else focusItem(model, parentItem(model, item));
         return;
       case 'Enter':
         if (ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
@@ -371,7 +404,7 @@ function wireTree(tree: HTMLElement, cb: OutlineCallbacks): void {
       const candidate = items[(at + step) % items.length];
       if (labelOf(candidate).indexOf(ch) === 0) {
         ev.preventDefault();
-        focusItem(tree, candidate);
+        focusItem(model, candidate);
         return;
       }
     }

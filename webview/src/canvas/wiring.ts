@@ -33,6 +33,7 @@ export interface EdgeWiring {
   openEdge(id: string, focusEditor: boolean): void;
   enterEdge(route: RoutedEdge): void;
   leaveEdge(route: RoutedEdge): void;
+  isHovered?(route: RoutedEdge): boolean;
   syncBundles(): void;
   pulse(route: RoutedEdge): void;
   stopFlow(): void;
@@ -41,20 +42,6 @@ export interface EdgeWiring {
 export function wireNodeEvents(element: HTMLElement, id: string, isGroup: boolean, port: NodeWiring): void {
   const target: HTMLElement = isGroup ? (element.querySelector('.mlv-group__header') as HTMLElement) : element;
   if (!target) return;
-
-  // The chevron owns the collapse gesture outright.
-  const chevron = element.querySelector('.mlv-group__chevron-btn') as HTMLElement | null;
-  if (chevron) {
-    on(chevron, 'click', (ev: MouseEvent) => {
-      ev.preventDefault();
-      ev.stopPropagation();
-      if (port.isGroup(id)) port.toggleCollapse(id);
-    });
-    on(chevron, 'dblclick', (ev: MouseEvent) => {
-      ev.preventDefault();
-      ev.stopPropagation();
-    });
-  }
 
   // A double-click emits click, click, dblclick. Anything that also answers a
   // double-click must therefore hold its single-click back long enough to see
@@ -70,7 +57,22 @@ export function wireNodeEvents(element: HTMLElement, id: string, isGroup: boolea
     clearTimeout(pending);
     pending = null;
   };
-  port.addDisposer(cancelPending);
+  if (collapsible) port.addDisposer(cancelPending);
+
+  // The chevron owns the collapse gesture outright.
+  const chevron = element.querySelector('.mlv-group__chevron-btn') as HTMLElement | null;
+  if (chevron) {
+    on(chevron, 'click', (ev: MouseEvent) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      cancelPending();
+      if (port.isGroup(id)) port.toggleCollapse(id);
+    });
+    on(chevron, 'dblclick', (ev: MouseEvent) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+    });
+  }
 
   on(target, 'click', (ev: MouseEvent) => {
     ev.stopPropagation();
@@ -137,7 +139,7 @@ export function wireEdgeEvents(g: SVGElement, route: RoutedEdge, port: EdgeWirin
     port.pulse(route);
   });
   on(element, 'blur', () => {
-    g.classList.remove('is-hover');
+    if (!port.isHovered || !port.isHovered(route)) g.classList.remove('is-hover');
     port.syncBundles();
     port.stopFlow();
   });

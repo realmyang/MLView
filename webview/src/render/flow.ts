@@ -215,9 +215,26 @@ export function streamsInLineage(route: RoutedEdge): boolean {
  * — so the flowing set is always a subset of the lit set.
  */
 export function lineageHops(routes: RoutedEdge[], id: string): { nodes: Map<string, number>; edges: Map<string, number> } {
+  const outAdj = new Map<string, RoutedEdge[]>();
+  const inAdj = new Map<string, RoutedEdge[]>();
+  for (const route of routes) {
+    let outList = outAdj.get(route.source);
+    if (!outList) {
+      outList = [];
+      outAdj.set(route.source, outList);
+    }
+    outList.push(route);
+    let inList = inAdj.get(route.target);
+    if (!inList) {
+      inList = [];
+      inAdj.set(route.target, inList);
+    }
+    inList.push(route);
+  }
   const nodes = new Map<string, number>([[id, 0]]);
   const edges = new Map<string, number>();
   const walk = (forward: boolean): void => {
+    const adj = forward ? outAdj : inAdj;
     let frontier = [id];
     const seen = new Set<string>([id]);
     let hop = 0;
@@ -225,10 +242,10 @@ export function lineageHops(routes: RoutedEdge[], id: string): { nodes: Map<stri
       hop++;
       const next: string[] = [];
       for (const cur of frontier) {
-        for (const route of routes) {
-          const from = forward ? route.source : route.target;
+        const incident = adj.get(cur);
+        if (!incident) continue;
+        for (const route of incident) {
           const to = forward ? route.target : route.source;
-          if (from !== cur) continue;
           const seenHop = edges.get(route.id);
           if (seenHop === undefined || hop < seenHop) edges.set(route.id, hop);
           if (seen.has(to)) continue;
@@ -338,7 +355,7 @@ export class FlowController {
     this.decorated = [];
     this.decoratedRoutes.clear();
     // A re-render replaces the map, so also sweep whatever is still standing.
-    for (const g of edges.values()) {
+    for (const g of new Set(edges.values())) {
       if (g.classList.contains('is-flowing') || g.classList.contains('is-flowing--pulse')) stripEdge(g);
     }
     this.host.canvas.removeAttribute('data-flow-settled');

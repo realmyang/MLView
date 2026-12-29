@@ -124,3 +124,33 @@ test('with lower-cased drive letters (win32 Uri.fsPath) the dirty lookup still m
   await h.diskEvent(fixture.panel, 'change', path.join(spelled, 'source.py'));
   assert.deepEqual(h.lastBanner(fixture.panel).codes, ['dirty']);
 });
+
+test('closing a dirty cited text document or notebook without saving clears the dirty banner', async () => {
+  const root = h.tempRoot('mlview-dirty-close-');
+  const nb = JSON.stringify({ cells: [{ cell_type: 'code', source: ['fit()\n'] }] });
+  const doc = h.workflow('source.py');
+  doc.evidence.push({ id: 'e2', file: 'flow.ipynb', cell: 0, line: 1, endLine: 1, quote: 'fit()' });
+  doc.nodes[0].evidence.push('e2');
+  doc.coverage.inspectedFiles.push('flow.ipynb');
+  const fixture = await h.openPanel({ root, raw: doc, files: { 'source.py': 'fit()\n', 'flow.ipynb': nb } });
+  fixtures.push(fixture);
+  const { panel } = fixture;
+  const sourcePath = path.join(root, 'source.py');
+  const nbPath = path.join(root, 'flow.ipynb');
+
+  // Dirty text document shows the dirty banner, then closing without saving clears it.
+  vscode.__setDocument(sourcePath, 'fit()\n# unsaved\n');
+  vscode.__setDirty(sourcePath, true);
+  for (const listener of [...vscode.__recorded.changeListeners]) listener({ document: { uri: vscode.Uri.file(sourcePath) } });
+  await h.waitFor(() => h.lastBanner(panel).codes.includes('dirty'), 'dirty banner did not appear for text document');
+  vscode.__closeDocument(sourcePath);
+  await h.waitFor(() => !h.lastBanner(panel).codes.includes('dirty'), 'dirty banner did not clear on text document close');
+
+  // Dirty notebook shows the dirty banner, then closing without saving clears it.
+  vscode.__setNotebooks([{ path: nbPath, cells: [{ text: 'fit()\n# unsaved\n' }] }]);
+  vscode.__setNotebookDirty(nbPath, true);
+  for (const listener of [...vscode.__recorded.notebookChangeListeners]) listener({ notebook: { uri: vscode.Uri.file(nbPath) } });
+  await h.waitFor(() => h.lastBanner(panel).codes.includes('dirty'), 'dirty banner did not appear for notebook');
+  vscode.__closeNotebook(nbPath);
+  await h.waitFor(() => !h.lastBanner(panel).codes.includes('dirty'), 'dirty banner did not clear on notebook close');
+});

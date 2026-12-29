@@ -85,8 +85,9 @@ export class RovingGroup {
       if (element.hidden) continue;
       if (typeof element.closest === 'function' && element.closest('[hidden]')) continue;
       if (element.getAttribute('aria-hidden') === 'true') continue;
-      // A search result is an option of the search field's listbox, driven by the field's keys.
+      // A search result or search panel control belongs to the search dropdown, not the toolbar.
       if (element.getAttribute('role') === 'option') continue;
+      if (typeof element.closest === 'function' && element.closest('.mlv-search__results')) continue;
       if (rendered && !isRendered(element)) continue;
       out.push(element);
     }

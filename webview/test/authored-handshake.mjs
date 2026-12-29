@@ -588,7 +588,22 @@ export async function authoredWalkHandshake() {
     assert.match(result.message, /source\.py/);
     // The host's message already says "not opened": it is announced as it is, once.
     assert.equal(page.window.document.querySelector('.mlv-root > [aria-live]').textContent, result.message);
-    process.stdout.write('  PASS  stale revision → "Review affected claims" → blocked by the host, nothing opened, the reason in the bar\n');
+
+    // Remounting the webview while walking Changed files preserves the active Changed files filter.
+    page.app.bridge.saveState(page.app.getState());
+    assert.equal(wire.state.walk.active, true);
+    assert.equal(wire.state.walk.filter, 'changed');
+    const reloaded = mountPage(wire);
+    await waitFor(
+      () => reloaded.app && $(reloaded, '[data-node-id="loss"]') && !$(reloaded, '.mlv-walkbar').hidden,
+      'the remounted stale page did not resume the review walk',
+    );
+    await sleep(50);
+    assert.equal(reloaded.app.walk.active, true, 'walk stays active after remount');
+    assert.equal(reloaded.app.walk.filter, 'changed', 'Changed files filter is preserved across remount');
+    assert.equal($(reloaded, '.mlv-walkbar__postext').textContent, 'Claim 1 of 5 · Changed files');
+    assert.equal($(reloaded, '.mlv-walkbar__filter[data-walk-filter="changed"]').getAttribute('aria-pressed'), 'true');
+    process.stdout.write('  PASS  stale revision → "Review affected claims" → blocked by the host, nothing opened, remount preserves Changed files filter\n');
   } finally {
     wire.controller.dispose();
     for (const page of wire.pages) page.window.close();

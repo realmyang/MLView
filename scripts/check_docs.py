@@ -215,16 +215,22 @@ def in_tree(root: Path, path: str, folder: bool) -> bool:
 
 
 def held(root: Path, target: Path) -> bool:
-    """Whether a link's target exists under the name the link gives.
+    """Whether a link's target exists inside root under the exact spelling the link gives.
 
-    Under root the spelling decides, also on a file system that ignores case. A target outside root is
-    looked up as the file system answers.
+    Every path component under root is matched case-sensitively, also on a file system that
+    ignores case. A target outside root is never held.
     """
     try:
         inside = Path(os.path.normpath(target)).relative_to(Path(os.path.normpath(root))).as_posix()
     except ValueError:
-        return target.exists()
-    return in_tree(root, inside, False) or in_tree(root, inside, True)
+        return False
+    if not (in_tree(root, inside, False) or in_tree(root, inside, True)):
+        return False
+    try:
+        target.resolve(strict=True).relative_to(root.resolve(strict=True))
+    except (OSError, ValueError, RuntimeError):
+        return False
+    return True
 
 
 def repository(root: Path) -> str | None:
@@ -304,8 +310,12 @@ def run(root: Path = ROOT) -> tuple[list[str], list[Path]]:
             parsed = urlsplit(target)
             if parsed.scheme or parsed.netloc:
                 continue
+            link_path = unquote(parsed.path)
+            if link_path.startswith("/"):
+                problems.append(f"{relative}: dead local link {target}")
+                continue
             # A link without a path names a heading of the file it stands in.
-            resolved = path.parent / unquote(parsed.path) if parsed.path else path
+            resolved = path.parent / link_path if link_path else path
             if not held(root, resolved):
                 problems.append(f"{relative}: dead local link {target}")
                 continue

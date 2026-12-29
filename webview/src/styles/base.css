@@ -118,8 +118,8 @@ html.mlv-fills-page > body > .mlv-root {
 }
 
 .mlv-btn--primary:hover {
-  background: var(--mlv-accent-solid);
-  filter: brightness(1.08);
+  background: color-mix(in srgb, var(--mlv-accent-solid) 86%, #000000);
+  border-color: color-mix(in srgb, var(--mlv-accent-solid) 86%, #000000);
 }
 
 /* In high contrast the accent is the background colour; the theme's button border draws the edge. */
@@ -325,6 +325,28 @@ body.vscode-using-screen-reader .mlv-root *::after {
   text-overflow: ellipsis;
   white-space: nowrap;
   min-width: 0;
+}
+
+.mlv-loc__file--split {
+  display: inline-flex;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.mlv-loc__dir {
+  flex: 0 9999 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mlv-loc__base {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .mlv-loc__at {

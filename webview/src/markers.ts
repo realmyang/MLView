@@ -57,14 +57,19 @@ export function highestSeverity(c: IssueCounts): Severity | null {
 /** One severity glyph as a standalone <svg>. */
 export function severityGlyph(severity: string, size = 18, label?: string): SVGElement {
   const sev = normalizeSeverity(severity);
-  const root = svg('svg', {
+  const attrs: Record<string, string | number> = {
     class: 'mlv-glyph mlv-glyph--' + sev,
     viewBox: '0 0 18 18',
     width: size,
     height: size,
-    role: 'img',
-    'aria-label': label || SEVERITY_WORD[sev] + ' severity',
-  });
+  };
+  if (label === '') {
+    attrs['aria-hidden'] = 'true';
+  } else {
+    attrs.role = 'img';
+    attrs['aria-label'] = label || SEVERITY_WORD[sev] + ' severity';
+  }
+  const root = svg('svg', attrs);
   const shape = document.createElementNS(SVG_NS, 'path');
   setAttrs(shape, {
     class: 'mlv-glyph__shape',

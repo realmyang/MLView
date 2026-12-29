@@ -167,6 +167,7 @@ export class Chrome {
   readonly toolbar: HTMLElement;
   readonly status: HTMLElement;
   readonly searchInput: HTMLInputElement;
+  readonly search: HTMLElement;
   readonly results: HTMLElement;
   /** Where `workflow.ts` puts the Refine… button, which it rebuilds with the composer. */
   readonly refineSlot: HTMLElement;
@@ -176,7 +177,6 @@ export class Chrome {
   private provenance: HTMLButtonElement;
   private provHost: HTMLElement;
   private provRev: HTMLElement;
-  private search: HTMLElement;
   private searchBtn: HTMLButtonElement;
   private sevButtons = new Map<Severity, HTMLButtonElement>();
   /** The word after the severity toggles, "findings": the unit their numbers count. */
@@ -244,11 +244,14 @@ export class Chrome {
     this.searchInput.setAttribute('aria-expanded', 'false');
     this.searchInput.setAttribute('aria-controls', uid + '-search-results');
     this.searchInput.autocomplete = 'off';
-    this.results = add(this.search, el('ul', 'mlv-search__results'));
-    this.results.id = uid + '-search-results';
-    this.results.setAttribute('role', 'listbox');
-    this.results.setAttribute('aria-label', 'Search results');
+    // Mounted on the header outside the roving toolbar so options and footer controls never
+    // join toolbar arrow navigation while keeping `.mlv-header` as the positioning block.
+    this.results = add(this.header, el('div', 'mlv-search__results'));
     this.results.hidden = true;
+    const listbox = add(this.results, el('ul', 'mlv-search__list'));
+    listbox.id = uid + '-search-results';
+    listbox.setAttribute('role', 'listbox');
+    listbox.setAttribute('aria-label', 'Search results');
     on(this.searchInput, 'input', () => cb.onQuery(this.searchInput.value));
     on(this.searchInput, 'keydown', (ev: KeyboardEvent) => cb.onSearchKey(ev));
     // A collapsed field that opened for a query closes again when it is left empty.

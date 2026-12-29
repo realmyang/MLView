@@ -145,7 +145,7 @@ export function renderAboutPane(panel: HTMLElement, s: AboutPaneState): void {
   const long = doc.request.question.length > ASKED_CLAMP_CHARS || doc.request.question.split('\n').length > ASKED_CLAMP_LINES;
   if (long) {
     question.setAttribute('data-clamped', 'true');
-    const more = button('mlv-link mlv-about__more', 'Show all', 'Show the whole question');
+    const more = button('mlv-link mlv-about__more', 'Show all', 'Show all of the question');
     more.setAttribute('aria-expanded', 'false');
     more.setAttribute('aria-controls', question.id);
     on(more, 'click', () => {
@@ -153,7 +153,7 @@ export function renderAboutPane(panel: HTMLElement, s: AboutPaneState): void {
       question.setAttribute('data-clamped', clamped ? 'false' : 'true');
       more.textContent = clamped ? 'Show less' : 'Show all';
       more.setAttribute('aria-expanded', clamped ? 'true' : 'false');
-      more.setAttribute('aria-label', clamped ? 'Show less of the question' : 'Show the whole question');
+      more.setAttribute('aria-label', clamped ? 'Show less of the question' : 'Show all of the question');
     });
     asked.appendChild(more);
   }
@@ -208,8 +208,7 @@ export function renderAboutPane(panel: HTMLElement, s: AboutPaneState): void {
 
   // The cited files, each with its freshness (colour only for a problem).
   const files = section(root, 'files', 'Cited files');
-  const cited: string[] = [];
-  for (const item of doc.evidence || []) if (cited.indexOf(item.file) < 0) cited.push(item.file);
+  const cited = Array.from(new Set((doc.evidence || []).map((item) => item.file)));
   if (!cited.length) {
     add(files, el('p', 'mlv-about__note', 'No file is cited.'));
   } else {

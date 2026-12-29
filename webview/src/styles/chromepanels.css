@@ -102,9 +102,10 @@
 .mlv-result__jump {
   flex: none;
   padding: 1px var(--mlv-s3);
+  border: 1px solid var(--mlv-border-strong);
   border-radius: var(--mlv-r-chip);
   background: var(--mlv-surface-2);
-  color: var(--mlv-accent);
+  color: var(--mlv-text);
   font-size: var(--mlv-fs-10);
   font-weight: var(--mlv-fw-medium);
 }
@@ -157,6 +158,8 @@
 .mlv-legend__body {
   overflow-y: auto;
   padding: var(--mlv-s4) var(--mlv-s5) var(--mlv-s5);
+  touch-action: pan-y;
+  overscroll-behavior: contain;
 }
 
 .mlv-legend__section + .mlv-legend__section {

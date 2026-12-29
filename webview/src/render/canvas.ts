@@ -334,10 +334,28 @@ export class ViewportController {
   private animToken = 0;
   /** The token of the animation in flight, 0 when none is. */
   private animLive = 0;
+  /** The pending `requestAnimationFrame` handle for the running animation, if any. */
+  private animRaf: number | null = null;
   constructor(canvas: HTMLElement, world: HTMLElement, onChange: (vp: Viewport) => void) {
     this.canvas = canvas;
     this.world = world;
     this.onChange = onChange;
+  }
+
+  /** Cancel any running viewport animation frame so detached or moved views do not tick. */
+  stopAnimation(): void {
+    this.animToken++;
+    this.animLive = 0;
+    if (this.animRaf !== null) {
+      if (typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
+        window.cancelAnimationFrame(this.animRaf);
+      }
+      this.animRaf = null;
+    }
+  }
+
+  destroy(): void {
+    this.stopAnimation();
   }
 
   setContent(w: number, h: number, frame: ReadableFrame | null = null): void {
@@ -363,7 +381,7 @@ export class ViewportController {
   }
 
   set(vp: Partial<Viewport>): void {
-    this.animToken++;
+    this.stopAnimation();
     this.fitted = false;
     if (typeof vp.x === 'number' && isFinite(vp.x)) this.vp.x = vp.x;
     if (typeof vp.y === 'number' && isFinite(vp.y)) this.vp.y = vp.y;
@@ -372,7 +390,7 @@ export class ViewportController {
   }
 
   panBy(dx: number, dy: number): void {
-    this.animToken++;
+    this.stopAnimation();
     this.fitted = false;
     this.vp.x += dx;
     this.vp.y += dy;
@@ -381,7 +399,7 @@ export class ViewportController {
 
   /** Zoom about a point in canvas-local coordinates. */
   zoomAt(factor: number, px: number, py: number): void {
-    this.animToken++;
+    this.stopAnimation();
     this.fitted = false;
     const next = clamp(this.vp.zoom * factor, MIN_ZOOM, MAX_ZOOM);
     const k = next / this.vp.zoom;
@@ -421,7 +439,7 @@ export class ViewportController {
   }
 
   private applyFit(padding: number, whole: boolean): void {
-    this.animToken++;
+    this.stopAnimation();
     const { w, h } = this.size();
     if (whole || !this.frame) {
       const { zoom } = fitPlan(this.contentW, this.contentH, w, h, padding);
@@ -566,7 +584,7 @@ export class ViewportController {
   }
 
   centerOn(rect: Rect, zoom?: number): void {
-    this.animToken++;
+    this.stopAnimation();
     this.fitted = false;
     const { w, h } = this.visibleArea();
     if (typeof zoom === 'number') this.vp.zoom = clamp(zoom, MIN_ZOOM, MAX_ZOOM);
@@ -629,7 +647,7 @@ export class ViewportController {
       const y = h / 2 - (rect.y + rect.h / 2) * z;
       const shift = clearOfAll(parts.map((p) => ({ x: p.x * z + x, y: p.y * z + y, w: p.w * z, h: p.h * z })), covered, w, h);
       if (!shift) continue;
-      this.animToken++;
+      this.stopAnimation();
       this.fitted = false;
       this.vp = { x: x + shift.dx, y: y + shift.dy, zoom: clamp(z, MIN_ZOOM, MAX_ZOOM) };
       this.apply();
@@ -720,12 +738,14 @@ export class ViewportController {
    * is stopped).
    */
   animateTo(target: Viewport, ms = VIEW_ANIMATION_MS, done?: () => void): void {
-    const token = ++this.animToken;
+    this.stopAnimation();
+    const token = this.animToken;
     this.fitted = false;
     const to: Viewport = { x: target.x, y: target.y, zoom: clamp(target.zoom, MIN_ZOOM, MAX_ZOOM) };
     const raf = typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function' ? window.requestAnimationFrame.bind(window) : null;
     const land = () => {
       this.animLive = 0;
+      this.animRaf = null;
       this.vp = { ...to };
       this.apply();
       if (done) done();
@@ -741,6 +761,7 @@ export class ViewportController {
     const start = Date.now();
     this.animLive = token;
     const frame = () => {
+      this.animRaf = null;
       if (token !== this.animToken) return;
       const t = Math.min(1, (Date.now() - start) / ms);
       if (t >= 1) {
@@ -751,9 +772,9 @@ export class ViewportController {
       const z = from.zoom * Math.pow(to.zoom / from.zoom, e);
       this.vp = { x: w / 2 - (c0.x + (c1.x - c0.x) * e) * z, y: h / 2 - (c0.y + (c1.y - c0.y) * e) * z, zoom: z };
       this.apply();
-      raf(frame);
+      if (token === this.animToken) this.animRaf = raf(frame);
     };
-    raf(frame);
+    this.animRaf = raf(frame);
   }
 
   /** True while an `animateTo` is under way (not landed, not stopped by another move). */

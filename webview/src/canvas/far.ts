@@ -108,6 +108,8 @@ export class FarView {
   private ctx: FarContext;
   private caps: FarCaps;
   private held: Held | null = null;
+  private cachedRoutes: RoutedEdge[] | null = null;
+  private routeById = new Map<string, RoutedEdge>();
 
   constructor(ctx: FarContext) {
     this.ctx = ctx;
@@ -131,6 +133,8 @@ export class FarView {
   /** Every box may have moved (a relayout), so the picture saved for the way back means nothing now. */
   relaid(): void {
     if (this.held) this.held.back = null;
+    this.cachedRoutes = null;
+    this.routeById.clear();
   }
 
   /* ── the walk's step ─────────────────────────────────────────────────────────────────── */
@@ -562,7 +566,17 @@ export class FarView {
   /** The drawn route that carries connection `id` (its own, or the merged cable it is part of). */
   private routeOf(id: string): RoutedEdge | null {
     const routes = this.ctx.routes();
-    return routes.find((r) => r.id === id) || routes.find((r) => r.ids.indexOf(id) >= 0) || null;
+    if (routes !== this.cachedRoutes) {
+      this.cachedRoutes = routes;
+      this.routeById.clear();
+      for (const r of routes) {
+        for (const memberId of r.ids) {
+          if (!this.routeById.has(memberId)) this.routeById.set(memberId, r);
+        }
+      }
+      for (const r of routes) this.routeById.set(r.id, r);
+    }
+    return this.routeById.get(id) || null;
   }
 
   /** That route's polyline in world coordinates, source first, or null when it is not drawn. */

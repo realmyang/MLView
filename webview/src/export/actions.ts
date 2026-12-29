@@ -17,6 +17,7 @@
 
 import { buildExportSvg, ExportSvgResult } from './svg.js';
 import { rasterize, utf8ToBase64 } from './raster.js';
+import { WEIGHT_BADGE_H, WEIGHT_MIN, weightBadgeAt, weightBadgeWidth } from '../render/weight.js';
 import type { Palette } from './palette.js';
 import type { ScenePlan } from '../render/plan.js';
 import type { Rect } from '../render/canvas.js';
@@ -45,12 +46,41 @@ export interface ExportRequest {
 }
 
 /**
- * The world rectangle the export draws: the whole frame, every lane and card at natural size.
+ * The world rectangle the export draws: the whole frame, expanded when any routed
+ * cable detour extends past the frame bounds so outer strokes are never clipped.
  * The ... menu offers this one region; the host calls it `all`, this renderer `diagram`.
  */
 export function regionRect(request: ExportRequest): Rect {
   const frame = request.plan.frame;
-  return { x: 0, y: 0, w: frame.width, h: frame.height };
+  let minX = 0;
+  let minY = 0;
+  let maxX = frame.width;
+  let maxY = frame.height;
+  const expand = (x0: number, y0: number, x1: number, y1: number) => {
+    if (x0 < minX) minX = x0;
+    if (y0 < minY) minY = y0;
+    if (x1 > maxX) maxX = x1;
+    if (y1 > maxY) maxY = y1;
+  };
+  const margin = 12;
+  for (const visual of request.plan.edges) {
+    const r = visual.route;
+    for (const p of r.points) {
+      expand(p.x - margin, p.y - margin, p.x + margin, p.y + margin);
+    }
+    const mark = visual.placement ? visual.placement.marker : r.mid;
+    if (visual.severity) {
+      expand(mark.x - 9.5, mark.y - 9.5, mark.x + 9.5, mark.y + 9.5);
+    }
+    const weight = visual.weight && visual.weight > 1 ? Math.floor(visual.weight) : 1;
+    if (weight >= WEIGHT_MIN) {
+      const hw = weightBadgeWidth(weight) / 2 + 1;
+      const hh = WEIGHT_BADGE_H / 2 + 1;
+      const at = weightBadgeAt(mark, r.midAngle, !!visual.severity || r.back);
+      expand(at.x - hw, at.y - hh, at.x + hw, at.y + hh);
+    }
+  }
+  return { x: minX, y: minY, w: maxX - minX, h: maxY - minY };
 }
 
 /** Build the picture. Everything downstream is a delivery of this one result. */

@@ -74,11 +74,16 @@ export function claimOrder(index: GraphIndex): Claim[] {
   const out: Claim[] = [];
   const nodeAt = new Map<string, number>();
   const nodes: string[] = [];
-  const visit = (id: string): void => {
-    if (nodeAt.has(id) || !index.nodeById.has(id)) return;
-    nodeAt.set(id, nodes.length);
-    nodes.push(id);
-    for (const child of index.laneChildren(id)) visit(child);
+  const visit = (start: string): void => {
+    const stack: string[] = [start];
+    while (stack.length > 0) {
+      const id = stack.pop()!;
+      if (nodeAt.has(id) || !index.nodeById.has(id)) continue;
+      nodeAt.set(id, nodes.length);
+      nodes.push(id);
+      const kids = index.laneChildren(id);
+      for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
+    }
   };
   for (const lane of index.lanes) for (const root of index.roots(lane.id)) visit(root);
   // A step the drawn hierarchy did not reach still gets its turn (a safety net).

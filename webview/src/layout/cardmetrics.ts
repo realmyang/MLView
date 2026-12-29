@@ -74,13 +74,21 @@ export function wrapTitle(label: string, width: number, maxLines = NODE_TITLE_MA
   if (hit) return hit;
   const lines = wrapUncached(label, width, maxLines);
   // Layout and the card both ask, once per relayout and per render; a bounded
-  // memo keeps a 2000-node document from re-splitting every label each time.
-  if (wrapCache.size >= WRAP_CACHE_MAX) wrapCache.clear();
+  // memo keeps a 2000-node document from re-splitting every label each time,
+  // evicting the oldest quarter rather than dropping the whole cache at once.
+  if (wrapCache.size >= WRAP_CACHE_MAX) {
+    let evicted = 0;
+    for (const oldKey of wrapCache.keys()) {
+      wrapCache.delete(oldKey);
+      if (++evicted >= WRAP_CACHE_EVICT) break;
+    }
+  }
   wrapCache.set(key, lines);
   return lines;
 }
 
 const WRAP_CACHE_MAX = 8192;
+const WRAP_CACHE_EVICT = Math.floor(WRAP_CACHE_MAX / 4);
 const wrapCache = new Map<string, string[]>();
 
 function wrapUncached(label: string, width: number, maxLines: number): string[] {

@@ -91,22 +91,25 @@ export function locationHit(index: GraphIndex, parsed: ParsedLocation): Location
   const nodes = index.graph.nodes || [];
   let best: LocationMatch | null = null;
   for (const node of nodes) {
-    if (!node.loc || !pathMatches(node.loc.file, parsed.path)) continue;
-    const start = node.loc.line;
-    const end = Math.max(start, node.loc.endLine || start);
-    const span = end - start;
-    let contains: boolean;
-    let distance: number;
-    if (parsed.line === null) {
-      // A bare file name means "the top of this file": the earliest node wins.
-      contains = false;
-      distance = start;
-    } else {
-      contains = parsed.line >= start && parsed.line <= end;
-      distance = contains ? 0 : parsed.line < start ? start - parsed.line : parsed.line - end;
+    const locs = node.evidenceLocs && node.evidenceLocs.length ? node.evidenceLocs : node.loc ? [node.loc] : [];
+    for (const loc of locs) {
+      if (!loc || !loc.file || !pathMatches(loc.file, parsed.path)) continue;
+      const start = loc.line;
+      const end = Math.max(start, loc.endLine || start);
+      const span = end - start;
+      let contains: boolean;
+      let distance: number;
+      if (parsed.line === null) {
+        // A bare file name means "the top of this file": the earliest node wins.
+        contains = false;
+        distance = start;
+      } else {
+        contains = parsed.line >= start && parsed.line <= end;
+        distance = contains ? 0 : parsed.line < start ? start - parsed.line : parsed.line - end;
+      }
+      const candidate: LocationMatch = { node, contains, distance, span };
+      if (!best || better(candidate, best)) best = candidate;
     }
-    const candidate: LocationMatch = { node, contains, distance, span };
-    if (!best || better(candidate, best)) best = candidate;
   }
   return best;
 }

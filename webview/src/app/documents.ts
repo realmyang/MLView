@@ -13,18 +13,25 @@ import type { MLGraph, ViewState } from '../types.js';
 
 /** A new document: index it, restore or default the collapse set, lay it out and repaint. */
 export function setGraph(app: App, graph: MLGraph, preserve?: Partial<ViewState>, announce = false): void {
+  app.resetTransientUi();
   app.graph = graph;
   const index = new GraphIndex(graph);
   app.index = index;
-  if (preserve && preserve.collapsed) app.collapsedState = preserve.collapsed.slice();
-  else if (!app.collapsedState.length && app.view.collapsed.size === 0) app.collapsedState = index.defaultCollapsed();
-
   const known = new Set(graph.nodes.map((n) => n.id));
+  if (preserve && preserve.collapsed) {
+    app.collapsedState = preserve.collapsed.filter((id) => known.has(id) && index.isGroup(id));
+  } else {
+    app.collapsedState = app.collapsedState.filter((id) => known.has(id) && index.isGroup(id));
+    const activeCollapsed = Array.from(app.view.collapsed).filter((id) => known.has(id) && index.isGroup(id));
+    if (!app.collapsedState.length && activeCollapsed.length === 0) app.collapsedState = index.defaultCollapsed();
+    else if (!app.collapsedState.length) app.collapsedState = activeCollapsed;
+  }
+
   app.view.setIndex(index);
   // Every flow element and every --mlv-flow-* property goes before the scene
   // is rebuilt, and the remembered endpoint ids reset.
   app.view.flow.clear();
-  app.view.setCollapsed(app.collapsedState.filter((id) => known.has(id) && index.isGroup(id)));
+  app.view.setCollapsed(app.collapsedState);
 
   if (preserve && preserve.selection !== undefined) app.selection = preserve.selection;
   if (app.selection && app.selection.kind === 'node' && !known.has(app.selection.id)) app.selection = null;
@@ -40,6 +47,7 @@ export function setGraph(app: App, graph: MLGraph, preserve?: Partial<ViewState>
   renderChrome(app);
   renderRail(app);
   app.view.applySelection(app.selection);
+  if (app.search) app.search.refresh();
   if (announce) {
     // The nouns the diagram prints (steps, findings), each count with
     // its unit; the high-severity count only when there is one.

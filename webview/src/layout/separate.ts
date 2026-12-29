@@ -653,7 +653,7 @@ function prepare(shape: Shape, i: number, j: number, vmin: number, vmax: number,
   for (const other of near.across) {
     if (!touches(other, box)) continue;
     if (j === i) {
-      if (other.c > here.a + 0.5 && other.c < here.b - 0.5) {
+      if (other.c > here.a + 0.5 && other.c < here.b - 0.5 && other.a + 0.5 < other.b - 0.5) {
         out.starts.push(other.a + 0.5);
         out.ends.push(other.b - 0.5);
       }

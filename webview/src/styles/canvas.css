@@ -12,6 +12,12 @@
   touch-action: none;
 }
 
+.mlv-canvas:focus-visible {
+  outline: 2px solid var(--mlv-focus);
+  outline-offset: -2px;
+  border-radius: 0;
+}
+
 .mlv-canvas[data-lod="compact"] {
   background-image: none;
 }
@@ -308,6 +314,7 @@
 }
 
 .mlv-zoom .mlv-zoom__btn {
+  --mlv-focus: var(--mlv-focus-strong);
   width: 20px;
   height: 18px;
   min-width: 0;
@@ -321,6 +328,10 @@
 .mlv-zoom .mlv-zoom__btn:hover {
   background: var(--mlv-surface-2);
   color: var(--mlv-text);
+}
+
+.mlv-zoom .mlv-zoom__btn:focus-visible {
+  outline-offset: -2px;
 }
 
 /* Pointer routing: the bands and group boxes are backdrop, only their headers

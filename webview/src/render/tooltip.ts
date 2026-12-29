@@ -10,6 +10,7 @@ import { add, clear, el, locSpan } from '../dom.js';
 import { severityGlyph } from '../markers.js';
 import { EDGE_MARKER_R, edgeKindText } from './edges.js';
 import { basisTagText } from './nodes.js';
+import { routeBasis } from './plan.js';
 import { changeSentence } from '../revisiondiff.js';
 import type { RevisionMark } from './nodes.js';
 import type { GraphIndex, IssuePredicate } from '../layout/model.js';
@@ -123,7 +124,8 @@ export class Tooltip {
     const authored = edge && edge.authoredKind ? ' · authored as ' + edge.authoredKind : '';
     add(this.root, el('div', 'mlv-tooltip__row', edgeKindText(route.kind) + (route.subkind ? ' · ' + route.subkind : '') + authored));
     // The basis only when it is not `observed`; observed claims carry no mark.
-    const basisText = edge ? basisTagText(edge.basis) : '';
+    const basis = routeBasis(route.ids, index) || (edge ? edge.basis : undefined);
+    const basisText = basisTagText(basis);
     if (basisText) add(this.root, el('div', 'mlv-tooltip__row mlv-tooltip__basis', basisText.replace('? ', '') + ', not observed'));
     if (edge && edge.loc.file) add(this.root, locSpan('mlv-tooltip__loc', edge.loc, 'div'));
     if (route.count > 1) add(this.root, el('div', 'mlv-tooltip__row', route.count + ' merged connections'));

@@ -123,7 +123,9 @@ export interface RootHint {
 }
 
 const inside = (child: string, parent: string): boolean => {
-    const rel = path.relative(parent, child);
+    const a = process.platform === 'win32' ? parent.toLowerCase() : parent;
+    const b = process.platform === 'win32' ? child.toLowerCase() : child;
+    const rel = path.relative(a, b);
     return !!rel && rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel);
 };
 
@@ -176,6 +178,13 @@ export async function findRootHint(input: {
     const missing = mostlyMissing(input.tracked, input.published, input.stale);
     if (!missing.length)
         return undefined;
+    let realRoot: string;
+    try {
+        realRoot = await fs.realpath(input.root);
+    }
+    catch {
+        return undefined;
+    }
     for (const base of rootHintCandidates(input.artifact, input.root)) {
         let realBase: string;
         try {
@@ -184,6 +193,8 @@ export async function findRootHint(input: {
         catch {
             continue;
         }
+        if (!inside(realBase, realRoot))
+            continue;
         let all = true;
         for (const rel of missing) {
             try {

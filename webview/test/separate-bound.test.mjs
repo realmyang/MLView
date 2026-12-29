@@ -669,3 +669,22 @@ test('a core under 100 groups is left as the router drew it, and the same core u
   assert.equal(off.uncertain, 1800);
   assert.notDeepEqual(routed(real, shallow).routes, off.routes);
 });
+
+test('short perpendicular strokes (<= 1 px) never produce negative crossing counts', () => {
+  const moving = [{
+    source: 's0',
+    target: 't0',
+    points: [pt(1000, 500), pt(1200, 500), pt(1200, 700), pt(1400, 700)],
+  }];
+  const fixed = [
+    // Forces the moving vertical run off x = 1200.
+    [pt(1200, 500), pt(1200, 700)],
+    // A real crossing stroke at x = 1208 (+1 crossing), paired with two 0.5 px stubs centered at x = 1208.
+    [pt(1204, 600), pt(1212, 600)],
+    [pt(1207.75, 550), pt(1208.25, 550)],
+    [pt(1207.75, 650), pt(1208.25, 650)],
+  ];
+  const out = separateExceptions(env(), fixed, moving);
+  const movedX = out[0][1].x;
+  assert.ok(movedX <= 1192, `cable moves to the crossing-free left lane instead of x=1208 (got x=${movedX})`);
+});

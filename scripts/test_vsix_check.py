@@ -250,3 +250,63 @@ def test_the_command_exits_0_without_a_problem_and_prints_each_problem_and_exits
     assert "FAIL" not in capsys.readouterr().out
     assert module.main([str(package(tmp_path, extra="notes.txt")), "--payload-only"]) == 1
     assert "FAIL: unexpected entry: notes.txt\n" in capsys.readouterr().out
+
+
+def package_raw_manifest(tmp_path, raw_manifest, assets=ASSETS, types=TYPES):
+    path = tmp_path / "malformed.vsix"
+    with zipfile.ZipFile(path, "w") as archive:
+        for name in sorted(module.ENTRIES):
+            value = b"asset"
+            if name.endswith("package.json"):
+                value = raw_manifest
+            elif name == "extension.vsixmanifest":
+                value = assets
+            elif name == "[Content_Types].xml":
+                value = types
+            archive.writestr(name, value)
+    return path
+
+
+def test_malformed_manifest_types_report_problems_without_crashing(tmp_path):
+    for raw, expected in (
+        (b"not-json", ["extension/package.json is not valid JSON"]),
+        (b"[]", ["extension/package.json must be a JSON object"]),
+        (json.dumps({"contributes": None}).encode(), ["extension/package.json contributes must be an object"]),
+        (json.dumps({"contributes": ["commands"]}).encode(), ["extension/package.json contributes must be an object"]),
+        (json.dumps({"contributes": {"commands": "mlview.openGeneratedDiagram"}}).encode(), ["unexpected or missing extension commands"]),
+        (json.dumps({"contributes": {"commands": [{"notCommand": "x"}]}}).encode(), ["unexpected or missing extension commands"]),
+        (json.dumps({"contributes": {"commands": [{"command": ["mlview.openGeneratedDiagram"]}]}}).encode(), ["unexpected or missing extension commands"]),
+        (json.dumps({"contributes": {"commands": [{"command": "mlview.openGeneratedDiagram"}],
+                                     "customEditors": [{"viewType": ["mlview.diagram"]}]}}).encode(), ["unexpected custom editors"]),
+        (json.dumps({"contributes": {"commands": [{"command": "mlview.openGeneratedDiagram"}],
+                                     "customEditors": [{"viewType": "mlview.diagram", "selector": None}]}}).encode(), ["unexpected custom editors"]),
+    ):
+        vsix = package_raw_manifest(tmp_path, raw)
+        assert module.check(tmp_path, vsix, payload_only=True).problems == expected, raw
+
+
+def test_malformed_or_commented_vsix_xml_is_reported_without_crashing(tmp_path):
+    bad_manifest = b"<PackageManifest><Assets>"
+    assert module.check(tmp_path, package(tmp_path, assets=bad_manifest), payload_only=True).problems == [
+        "extension.vsixmanifest is not valid XML"
+    ]
+    bad_types = b"<Types><Default"
+    assert module.check(tmp_path, package(tmp_path, types=bad_types), payload_only=True).problems == [
+        "[Content_Types].xml is not valid XML"
+    ]
+    # Namespaced XML elements match by local name; commented-out elements do not count.
+    namespaced = (
+        b'<?xml version="1.0" encoding="utf-8"?>'
+        b'<PackageManifest xmlns="http://schemas.microsoft.com/developer/vsx-schema/2011"><Assets>'
+        b'<Asset Type="Microsoft.VisualStudio.Services.Content.Changelog" Path="extension/changelog.md" />'
+        b'</Assets></PackageManifest>'
+    )
+    assert module.check(tmp_path, package(tmp_path, assets=namespaced), payload_only=True).problems == []
+    commented = (
+        b'<PackageManifest><Assets>'
+        b'<!-- <Asset Type="Microsoft.VisualStudio.Services.Content.Changelog" Path="extension/changelog.md" /> -->'
+        b'</Assets></PackageManifest>'
+    )
+    assert module.check(tmp_path, package(tmp_path, assets=commented), payload_only=True).problems == [
+        "extension.vsixmanifest offers no changelog asset at extension/changelog.md"
+    ]

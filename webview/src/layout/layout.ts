@@ -253,119 +253,186 @@ function countNodesInLane(index: GraphIndex, laneId: string): number {
   return n;
 }
 
+interface ContainerPlan {
+  ids: string[];
+  depth: number;
+  w: number;
+  h: number;
+  minX: number;
+  minY: number;
+  local: Map<string, { x: number; y: number; w: number; h: number }>;
+  inner: Map<string, ContainerPlan>;
+}
+
 function layoutContainer(
   index: GraphIndex,
   collapsed: Set<string>,
-  ids: string[],
-  depth: number,
+  rootIds: string[],
+  rootDepth: number,
   laneId: string,
   rankEdges: MLEdge[],
   boxes: Map<string, LayoutBox>,
 ): Placer {
-  if (ids.length === 0) return { w: 0, h: 0, place: () => undefined };
+  if (rootIds.length === 0) return { w: 0, h: 0, place: () => undefined };
 
-  const member = new Set(ids);
-  const inner = new Map<string, Placer>();
-  const size = new Map<string, { w: number; h: number }>();
-
-  const g = new dagre.graphlib.Graph();
-  g.setGraph({ ...DAGRE_OPTS });
-  g.setDefaultEdgeLabel(() => ({}));
-
-  for (const id of ids) {
-    const node = index.nodeById.get(id);
-    if (!node) continue;
-    const group = index.isGroup(id);
-    const isCollapsed = collapsed.has(id);
-    if (group && !isCollapsed) {
-      const kids = index.laneChildren(id);
-      const child = layoutContainer(index, collapsed, kids, depth + 1, laneId, rankEdges, boxes);
-      inner.set(id, child);
-      const w = Math.max(GROUP_MIN_W, child.w + 2 * GROUP_PAD);
-      const h = Math.max(GROUP_MIN_H, GROUP_HEADER_H + child.h + GROUP_PAD);
-      size.set(id, { w, h });
-    } else if (group && isCollapsed) {
-      size.set(id, cardSize(node, true));
-    } else {
-      size.set(id, cardSize(node, false));
-    }
-    const s = size.get(id)!;
-    g.setNode(id, { width: s.w, height: s.h });
+  interface WorkFrame {
+    ids: string[];
+    depth: number;
+    ownerId: string | null;
+    parent: WorkFrame | null;
+    expanded: boolean;
+    inner: Map<string, ContainerPlan>;
   }
 
-  // Lift each edge to this container's sibling level; drop the ones that leave it.
-  const seen = new Map<string, number>();
-  for (const e of rankEdges) {
-    const s = liftTo(index, e.source, member);
-    const t = liftTo(index, e.target, member);
-    if (!s || !t || s === t) continue;
-    const key = s + '\u0000' + t;
-    const prev = seen.get(key) || 0;
-    const weight = prev + edgeWeight(e.kind);
-    seen.set(key, weight);
-    g.setEdge(s, t, { weight, minlen: 1 });
-  }
+  const stack: WorkFrame[] = [{ ids: rootIds, depth: rootDepth, ownerId: null, parent: null, expanded: false, inner: new Map() }];
+  let rootPlan: ContainerPlan | null = null;
 
-  dagre.layout(g);
-  wrapTallRanks(g, ids);
-  wrapWideRows(g, ids);
-
-  let minX = Infinity;
-  let minY = Infinity;
-  let maxX = -Infinity;
-  let maxY = -Infinity;
-  const local = new Map<string, { x: number; y: number; w: number; h: number }>();
-  for (const id of ids) {
-    const dn: any = g.node(id);
-    if (!dn) continue;
-    const w = dn.width;
-    const h = dn.height;
-    const x = dn.x - w / 2;
-    const y = dn.y - h / 2;
-    local.set(id, { x, y, w, h });
-    minX = Math.min(minX, x);
-    minY = Math.min(minY, y);
-    maxX = Math.max(maxX, x + w);
-    maxY = Math.max(maxY, y + h);
-  }
-  if (!isFinite(minX)) {
-    minX = 0;
-    minY = 0;
-    maxX = 0;
-    maxY = 0;
-  }
-
-  const width = Math.max(0, maxX - minX);
-  const height = Math.max(0, maxY - minY);
-
-  return {
-    w: width,
-    h: height,
-    place(ox: number, oy: number) {
-      for (const id of ids) {
-        const l = local.get(id);
-        if (!l) continue;
-        const x = round(ox + (l.x - minX));
-        const y = round(oy + (l.y - minY));
-        const group = index.isGroup(id);
-        const isCollapsed = collapsed.has(id);
-        boxes.set(id, {
-          id,
-          x,
-          y,
-          w: l.w,
-          h: l.h,
-          laneId,
-          depth,
-          isGroup: group,
-          collapsed: group && isCollapsed,
-          headerH: group && !isCollapsed ? GROUP_HEADER_H : 0,
-        });
-        const child = inner.get(id);
-        if (child) {
-          const innerX = x + Math.max(GROUP_PAD, (l.w - child.w) / 2);
-          child.place(round(innerX), round(y + GROUP_HEADER_H));
+  while (stack.length > 0) {
+    const top = stack[stack.length - 1];
+    if (!top.expanded) {
+      top.expanded = true;
+      const childrenToPush: WorkFrame[] = [];
+      for (const id of top.ids) {
+        const node = index.nodeById.get(id);
+        if (!node) continue;
+        if (index.isGroup(id) && !collapsed.has(id)) {
+          const kids = index.laneChildren(id);
+          if (kids.length === 0) {
+            top.inner.set(id, { ids: [], depth: top.depth + 1, w: 0, h: 0, minX: 0, minY: 0, local: new Map(), inner: new Map() });
+          } else {
+            childrenToPush.push({ ids: kids, depth: top.depth + 1, ownerId: id, parent: top, expanded: false, inner: new Map() });
+          }
         }
+      }
+      for (let i = childrenToPush.length - 1; i >= 0; i--) stack.push(childrenToPush[i]);
+      continue;
+    }
+
+    stack.pop();
+    const ids = top.ids;
+    const member = new Set(ids);
+    // Prefix dagre keys so Object.prototype names like "constructor" or "toString" never collide
+    // with graphlib's plain-object node map; `'n:' + a < 'n:' + b` preserves tie-break ordering.
+    const keyOf = (id: string) => 'n:' + id;
+    const g = new dagre.graphlib.Graph();
+    g.setGraph({ ...DAGRE_OPTS });
+    g.setDefaultEdgeLabel(() => ({}));
+
+    for (const id of ids) {
+      const node = index.nodeById.get(id);
+      if (!node) continue;
+      const group = index.isGroup(id);
+      const isCollapsed = collapsed.has(id);
+      let s: { w: number; h: number };
+      if (group && !isCollapsed) {
+        const child = top.inner.get(id)!;
+        s = {
+          w: Math.max(GROUP_MIN_W, child.w + 2 * GROUP_PAD),
+          h: Math.max(GROUP_MIN_H, GROUP_HEADER_H + child.h + GROUP_PAD),
+        };
+      } else if (group && isCollapsed) {
+        s = cardSize(node, true);
+      } else {
+        s = cardSize(node, false);
+      }
+      g.setNode(keyOf(id), { width: s.w, height: s.h });
+    }
+
+    // Lift each edge to this container's sibling level; drop the ones that leave it.
+    if (member.size > 1) {
+      const seen = new Map<string, number>();
+      for (const e of rankEdges) {
+        const s = liftTo(index, e.source, member);
+        const t = liftTo(index, e.target, member);
+        if (!s || !t || s === t) continue;
+        const key = s + '\u0000' + t;
+        const prev = seen.get(key) || 0;
+        const weight = prev + edgeWeight(e.kind);
+        seen.set(key, weight);
+        g.setEdge(keyOf(s), keyOf(t), { weight, minlen: 1 });
+      }
+    }
+
+    dagre.layout(g);
+    const keyedIds = ids.map(keyOf);
+    wrapTallRanks(g, keyedIds);
+    wrapWideRows(g, keyedIds);
+
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    const local = new Map<string, { x: number; y: number; w: number; h: number }>();
+    for (const id of ids) {
+      const dn: any = g.node(keyOf(id));
+      if (!dn) continue;
+      const w = dn.width;
+      const h = dn.height;
+      const x = dn.x - w / 2;
+      const y = dn.y - h / 2;
+      local.set(id, { x, y, w, h });
+      minX = Math.min(minX, x);
+      minY = Math.min(minY, y);
+      maxX = Math.max(maxX, x + w);
+      maxY = Math.max(maxY, y + h);
+    }
+    if (!isFinite(minX)) {
+      minX = 0;
+      minY = 0;
+      maxX = 0;
+      maxY = 0;
+    }
+
+    const plan: ContainerPlan = {
+      ids,
+      depth: top.depth,
+      w: Math.max(0, maxX - minX),
+      h: Math.max(0, maxY - minY),
+      minX,
+      minY,
+      local,
+      inner: top.inner,
+    };
+    if (top.parent && top.ownerId !== null) top.parent.inner.set(top.ownerId, plan);
+    else rootPlan = plan;
+  }
+
+  const root = rootPlan!;
+  return {
+    w: root.w,
+    h: root.h,
+    place(ox: number, oy: number) {
+      const placeStack: Array<{ plan: ContainerPlan; ox: number; oy: number }> = [{ plan: root, ox, oy }];
+      while (placeStack.length > 0) {
+        const cur = placeStack.pop()!;
+        const { plan } = cur;
+        const next: Array<{ plan: ContainerPlan; ox: number; oy: number }> = [];
+        for (const id of plan.ids) {
+          const l = plan.local.get(id);
+          if (!l) continue;
+          const x = round(cur.ox + (l.x - plan.minX));
+          const y = round(cur.oy + (l.y - plan.minY));
+          const group = index.isGroup(id);
+          const isCollapsed = collapsed.has(id);
+          boxes.set(id, {
+            id,
+            x,
+            y,
+            w: l.w,
+            h: l.h,
+            laneId,
+            depth: plan.depth,
+            isGroup: group,
+            collapsed: group && isCollapsed,
+            headerH: group && !isCollapsed ? GROUP_HEADER_H : 0,
+          });
+          const child = plan.inner.get(id);
+          if (child && child.ids.length > 0) {
+            const innerX = x + Math.max(GROUP_PAD, (l.w - child.w) / 2);
+            next.push({ plan: child, ox: round(innerX), oy: round(y + GROUP_HEADER_H) });
+          }
+        }
+        for (let i = next.length - 1; i >= 0; i--) placeStack.push(next[i]);
       }
     },
   };

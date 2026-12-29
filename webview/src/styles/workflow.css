@@ -8,7 +8,7 @@
  */
 .mlv-workflow {
   position: relative;
-  z-index: 45;
+  z-index: 55;
   flex: none;
   height: 0;
 }
@@ -66,7 +66,7 @@
   line-height: 1.45;
   color: var(--mlv-text, var(--vscode-foreground, inherit));
   background: var(--mlv-surface-2, var(--vscode-editorWidget-background, transparent));
-  border-bottom: 1px solid var(--mlv-sev-medium, var(--vscode-editorWarning-foreground, currentColor));
+  border-bottom: 1px solid var(--mlv-stale-ink, var(--vscode-editorWarning-foreground, currentColor));
 }
 
 /*
@@ -84,12 +84,14 @@
   color: var(--mlv-text);
   background: var(--mlv-surface-2);
   border-bottom: 1px solid var(--mlv-border);
+  /* Focus rings on --mlv-surface-2 use --mlv-focus-strong so they clear 3:1 across themes. */
+  --mlv-focus: var(--mlv-focus-strong);
 }
 .mlv-hostnotice[hidden] { display: none; }
-.mlv-hostnotice--warn { border-bottom-color: var(--mlv-sev-medium); }
+.mlv-hostnotice--warn { border-bottom-color: var(--mlv-stale-ink); }
 .mlv-hostnotice--error { border-bottom-color: var(--mlv-sev-high); }
 .mlv-hostnotice__icon { flex: none; display: flex; padding-top: 2px; }
-.mlv-hostnotice--warn .mlv-hostnotice__icon { color: var(--mlv-sev-medium); }
+.mlv-hostnotice--warn .mlv-hostnotice__icon { color: var(--mlv-stale-ink); }
 .mlv-hostnotice--error .mlv-hostnotice__icon { color: var(--mlv-sev-high); }
 .mlv-hostnotice__text {
   flex: 1 1 auto;

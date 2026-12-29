@@ -97,6 +97,7 @@ export class CanvasView {
   private panelWidth = 0;
   private indexFolded = false;
   private indexHidden = false;
+  private overlaySuppressed = false;
   /** The phase a move to a phase landed on, where the next arrow key starts. */
   private arrowLane: string | null = null;
   /**
@@ -120,6 +121,8 @@ export class CanvasView {
   private revisionChanges: RevisionDiff | null = null;
   private nodeEls = new Map<string, HTMLElement>();
   private edgeEls = new Map<string, SVGElement>();
+  /** Every authored edge id (including merged route members) -> its drawn route. */
+  private routeById = new Map<string, RoutedEdge>();
   /** Route id -> where its severity marker is drawn, for the edge hover resolver. */
   private markerPoints = new Map<string, Point>();
   /** Which cross-lane trunks are drawn, and which cables they hold. */
@@ -130,7 +133,12 @@ export class CanvasView {
    * never share the motion path a charge rides.
    */
   private readonly mountSerial = nextMountSerial();
+  /** Panel-lifetime listeners and observers torn down on `destroy()`. */
   private disposers: (() => void)[] = [];
+  /** Per-render timers and disposers drained at the start of every `render()` and on `destroy()`. */
+  private sceneDisposers: (() => void)[] = [];
+  /** Active highlight pulse timeouts for the current scene, cancelled on teardown or re-render. */
+  private pulseTimers = new Set<ReturnType<typeof setTimeout>>();
   /** WHEN a charge runs, and the latch cascade that keeps it running. */
   readonly flow: FlowBinding;
   /** Selection, hover, the lineage trace and focus mode (canvas/emphasis.ts). */
@@ -288,6 +296,13 @@ export class CanvasView {
       hoverNodeId: () => this.emphasis.hoverNodeId,
       lockedNodeId: () => this.emphasis.lockedNodeId,
       hoverEdgeId: () => this.edgeHover.hoveredId,
+      focusedEdgeId: () => {
+        const doc = this.canvasEl.ownerDocument;
+        const active = doc ? (doc.activeElement as Element | null) : null;
+        if (!active || !this.canvasEl.contains(active) || !active.classList.contains('mlv-edge__hit')) return null;
+        const g = typeof active.closest === 'function' ? active.closest('.mlv-edge[data-edge-id]') : null;
+        return g ? g.getAttribute('data-edge-id') : null;
+      },
       toast: (text) => this.toasts.show(text),
       // The cap of a far connection takes the colour its line is drawn in.
       onFlowChange: () => this.host.onFarStale(),
@@ -308,7 +323,7 @@ export class CanvasView {
       keep: (issue) => this.host.keep(issue),
       announce: (text) => this.host.announce(text),
       toast: (text) => this.toasts.show(text),
-      hoverHeld: () => this.hoverHeld,
+      hoverHeld: () => this.hoverHeld || this.overview.open,
     });
 
     // Which cable the pointer owns is decided by geometry, not by document
@@ -334,7 +349,7 @@ export class CanvasView {
       changed: () => this.syncBundles(),
       openDelayMs: HOVER_OPEN_MS,
       closeDelayMs: HOVER_CLOSE_MS,
-      held: () => this.hoverHeld,
+      held: () => this.hoverHeld || this.overview.open,
     });
     // Before the cable resolver's own pointermove, so a real move ends a hold before it resolves.
     this.disposers.push(on(this.canvasEl, 'pointermove', (ev: PointerEvent) => this.trackPointer(ev)));
@@ -428,6 +443,18 @@ export class CanvasView {
     this.syncPhaseIndex();
   }
 
+  /** Suppress the floating phase index while a viewer overlay (Legend, Shortcuts) is open. */
+  setOverlaySuppressed(suppressed: boolean): void {
+    if (this.overlaySuppressed === suppressed) return;
+    this.overlaySuppressed = suppressed;
+    if (suppressed) {
+      this.emphasis.dropHover();
+      this.edgeHover.drop();
+      this.tooltip.hide();
+    }
+    this.syncPhaseIndex();
+  }
+
   /** The phase index's element (tests read it). */
   get phaseIndexElement(): HTMLElement {
     return this.phaseIndex.root;
@@ -467,7 +494,12 @@ export class CanvasView {
     const height = this.canvasEl.getBoundingClientRect().height;
     const wide = !(this.panelWidth > 0) || this.panelWidth >= PHASE_INDEX_LIST_MIN_W;
     const tall = !(height > 0) || height >= PHASE_INDEX_LIST_MIN_H;
-    this.phaseIndex.setMode({ roomy: wide && tall, folded: this.indexFolded, hidden: this.indexHidden, suppressed: this.overview.open });
+    this.phaseIndex.setMode({
+      roomy: wide && tall,
+      folded: this.indexFolded,
+      hidden: this.indexHidden,
+      suppressed: this.overview.open || this.overlaySuppressed,
+    });
     this.noteIndexShape();
   }
 
@@ -537,6 +569,8 @@ export class CanvasView {
     const doc = this.canvasEl.ownerDocument;
     const active = doc ? (doc.activeElement as HTMLElement | null) : null;
     this.overviewReturn = active && active !== doc!.body ? active : null;
+    this.emphasis.dropHover();
+    this.edgeHover.drop();
     this.tooltip.hide();
     const input = overviewInput(this.index, (issue) => this.host.keep(issue));
     const size = this.viewport.size();
@@ -649,7 +683,9 @@ export class CanvasView {
       const card = this.nodeEls.get(this.index.visibleRepresentative(target.id, this.collapsedSet));
       element = card && card.classList.contains('mlv-group') ? card.querySelector('.mlv-group__header') : card;
     } else if (target && target.kind === 'edge') {
-      element = this.edgeEls.get(target.id)?.querySelector('.mlv-edge__hit');
+      const route = this.routeById.get(target.id);
+      const edgeEl = this.edgeEls.get(route ? route.id : target.id);
+      element = edgeEl ? edgeEl.querySelector('.mlv-edge__hit') : null;
     }
     this.focusSafely((element as HTMLElement | null) || this.canvasEl);
   }
@@ -696,6 +732,7 @@ export class CanvasView {
   render(): void {
     const inputs = this.planInputs();
     if (!inputs) return;
+    this.drainSceneDisposers();
     // One port per render, not one per card: the scene below calls these for
     // every node and every edge it builds.
     const nodePort = this.nodeWiring();
@@ -718,7 +755,20 @@ export class CanvasView {
       },
     );
     this.nodeEls = scene.nodeEls;
-    this.edgeEls = scene.edgeEls;
+    const edgeEls = new Map<string, SVGElement>();
+    const routeById = new Map<string, RoutedEdge>();
+    for (const visual of scene.plan.edges) {
+      const route = visual.route;
+      const element = scene.edgeEls.get(route.id);
+      for (const id of route.ids) {
+        if (element && !edgeEls.has(id)) edgeEls.set(id, element);
+        if (!routeById.has(id)) routeById.set(id, route);
+      }
+      if (element) edgeEls.set(route.id, element);
+      routeById.set(route.id, route);
+    }
+    this.edgeEls = edgeEls;
+    this.routeById = routeById;
     this.markerPoints = new Map();
     for (const visual of scene.plan.edges) if (visual.severity) this.markerPoints.set(visual.route.id, markerPoint(visual));
     this.bundles.adopt(scene.bundleEls, scene.plan.bundles.map((v) => v.bundle));
@@ -929,7 +979,7 @@ export class CanvasView {
       hoverIntent: (id: string | null) => this.emphasis.hoverIntent(id),
       activateNode: (id: string, ev?: MouseEvent) => this.host.activateNode(id, ev),
       openNode: (id: string, focusEditor: boolean) => this.host.openNode(id, focusEditor),
-      addDisposer: (dispose: () => void) => this.disposers.push(dispose),
+      addDisposer: (dispose: () => void) => this.sceneDisposers.push(dispose),
     };
   }
 
@@ -939,6 +989,7 @@ export class CanvasView {
       openEdge: (id: string, focusEditor: boolean) => this.host.openEdge(id, focusEditor),
       enterEdge: (route: RoutedEdge) => this.edgeHover.enter(route),
       leaveEdge: (route: RoutedEdge) => this.edgeHover.leave(route),
+      isHovered: (route: RoutedEdge) => this.edgeHover.hoveredId === route.id,
       syncBundles: () => this.syncBundles(),
       pulse: (route: RoutedEdge) => this.flow.pulse(route),
       stopFlow: () => this.flow.stop(),
@@ -1082,10 +1133,7 @@ export class CanvasView {
     if (this.viewport.fitsAt(box, this.viewport.vp.zoom, 0)) this.viewport.centerOn(box);
     else this.viewport.revealRect(box);
     if (!pulse) return;
-    const element = this.nodeEls.get(visible);
-    if (!element) return;
-    element.classList.add('is-pulse');
-    setTimeout(() => element.classList.remove('is-pulse'), 700);
+    this.pulseNode(visible);
   }
 
   /**
@@ -1132,7 +1180,8 @@ export class CanvasView {
       const element = this.nodeEls.get(nodeId);
       next = element && element.classList.contains('mlv-group') ? element.querySelector('.mlv-group__header') : element;
     } else if (edgeId) {
-      next = this.edgeEls.get(edgeId)?.querySelector('.mlv-edge__hit');
+      const route = this.routeById.get(edgeId);
+      next = this.edgeEls.get(route ? route.id : edgeId)?.querySelector('.mlv-edge__hit');
     }
     if (!next) return;
     try {
@@ -1347,7 +1396,11 @@ export class CanvasView {
     const element = this.nodeEls.get(id);
     if (!element) return;
     element.classList.add('is-pulse');
-    setTimeout(() => element.classList.remove('is-pulse'), 700);
+    const timer = setTimeout(() => {
+      this.pulseTimers.delete(timer);
+      element.classList.remove('is-pulse');
+    }, 700);
+    this.pulseTimers.add(timer);
   }
 
   zoomStep(dir: number): void {
@@ -1409,15 +1462,33 @@ export class CanvasView {
 
   /** The rendered card's accessible name — used by the live announcer. */
   labelOf(id: string): string | null {
-    const element = this.nodeEls.get(id);
-    return element ? element.getAttribute('aria-label') : null;
+    const shown = this.index ? this.index.visibleRepresentative(id, this.collapsedSet) : id;
+    const element = this.nodeEls.get(shown);
+    if (!element) return null;
+    const labelled = element.classList.contains('mlv-group') ? element.querySelector('.mlv-group__header') || element : element;
+    return labelled.getAttribute('aria-label');
   }
 
   toast(text: string): void {
     this.toasts.show(text);
   }
 
+  private drainSceneDisposers(): void {
+    for (const timer of this.pulseTimers) clearTimeout(timer);
+    this.pulseTimers.clear();
+    for (const dispose of this.sceneDisposers) {
+      try {
+        dispose();
+      } catch (_e) {
+        /* a timer or listener may already have been cleared */
+      }
+    }
+    this.sceneDisposers = [];
+  }
+
   destroy(): void {
+    this.viewport.destroy();
+    this.drainSceneDisposers();
     this.phaseIndex.destroy();
     this.overview.destroy();
     this.emphasis.destroy();

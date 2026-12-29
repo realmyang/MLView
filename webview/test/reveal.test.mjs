@@ -386,8 +386,8 @@ for (const [name, opts] of PANELS) {
             const whyTarget = offScreen(ctx, edge.target);
             if (whyTarget) failures.push(`${edge.id} target ${whyTarget}`);
           }
-          // The keyboard is on the connection, or on the canvas when it is drawn in a bundle.
-          const hit = ctx.document.querySelector(`.mlv-edge[data-edge-id="${edge.id}"] .mlv-edge__hit`);
+          // The keyboard is on the connection (including a merged cable), or on the canvas when it is drawn in a bundle.
+          const hit = ctx.document.querySelector(`.mlv-edge[data-edge-ids~="${edge.id}"] .mlv-edge__hit`);
           if (ctx.document.activeElement !== (hit || ctx.canvas)) failures.push(`${edge.id}: not focused`);
         }
         assert.equal(edgesChecked, document.edges.length, 'every connection was revealed');

@@ -35,6 +35,8 @@ export interface FlowBindingHost {
   lockedNodeId(): string | null;
   /** The cable the pointer owns right now, or null — the cascade's last rung. */
   hoverEdgeId(): string | null;
+  /** The cable currently holding DOM focus, or null. */
+  focusedEdgeId?(): string | null;
   toast(text: string): void;
   /** A cable may be drawn in another colour now (`FlowHost.onChange`). */
   onFlowChange?(): void;
@@ -90,6 +92,8 @@ export class FlowBinding {
    * same card quote different counts.
    */
   private cappedKey: string | null = null;
+  private cachedRoutes: RoutedEdge[] | null = null;
+  private routeIndex = new Map<string, RoutedEdge>();
 
   constructor(host: FlowBindingHost) {
     this.host = host;
@@ -157,6 +161,8 @@ export class FlowBinding {
   /** Idempotent, and the only thing the re-projection path needs. */
   clear(): void {
     this.cappedKey = null;
+    this.cachedRoutes = null;
+    this.routeIndex.clear();
     this.controller.clear();
   }
 
@@ -232,6 +238,14 @@ export class FlowBinding {
         return;
       }
     }
+    const focused = this.host.focusedEdgeId ? this.host.focusedEdgeId() : null;
+    if (focused) {
+      const route = this.routeById(focused);
+      if (route) {
+        this.controller.pulse(route);
+        return;
+      }
+    }
     this.controller.clear();
   }
 
@@ -243,10 +257,20 @@ export class FlowBinding {
   /* ── the keyboard's view of a connection ───────────────────────────── */
 
   routeById(id: string): RoutedEdge | null {
-    for (const route of this.host.routes()) {
-      if (route.id === id) return route;
+    const routes = this.host.routes();
+    if (routes !== this.cachedRoutes) {
+      this.cachedRoutes = routes;
+      this.routeIndex.clear();
+      for (const route of routes) {
+        if (route.ids) {
+          for (const memberId of route.ids) {
+            if (!this.routeIndex.has(memberId)) this.routeIndex.set(memberId, route);
+          }
+        }
+      }
+      for (const route of routes) this.routeIndex.set(route.id, route);
     }
-    return null;
+    return this.routeIndex.get(id) || null;
   }
 
   /** Every route incident to `id` IN THE CURRENT PROJECTION. */
@@ -256,7 +280,9 @@ export class FlowBinding {
 
   /** Move the DOM focus onto a connection's hit path. */
   focusEdge(id: string): boolean {
-    const g = this.host.edges().get(id);
+    const route = this.routeById(id);
+    const edges = this.host.edges();
+    const g = (route ? edges.get(route.id) : undefined) || edges.get(id);
     if (!g) return false;
     const hit = g.querySelector('.mlv-edge__hit') as unknown as HTMLElement | null;
     if (!hit || typeof hit.focus !== 'function') return false;
@@ -298,6 +324,8 @@ export class FlowBinding {
   }
 
   destroy(): void {
+    this.cachedRoutes = null;
+    this.routeIndex.clear();
     this.motionWatch.destroy();
   }
 }

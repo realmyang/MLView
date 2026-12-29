@@ -15,12 +15,15 @@
 # wins — it is checked, never second-guessed.
 
 mlview_python_is_usable() {
-  command -v "$1" >/dev/null 2>&1 || return 1
+  mlview_python_path=$(command -v "$1" 2>/dev/null) || return 1
+  case "$mlview_python_path" in
+    */WindowsApps/*|*\\WindowsApps\\*) return 1 ;;
+  esac
   "$1" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' >/dev/null 2>&1
 }
 
 mlview_pick_python() {
-  if [ -n "$PYTHON" ]; then
+  if [ -n "${PYTHON:-}" ]; then
     if mlview_python_is_usable "$PYTHON"; then
       export PYTHON
       return 0

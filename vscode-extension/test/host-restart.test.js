@@ -688,3 +688,21 @@ test('activation runs the recovery', async () => {
     extension.deactivate();
   }
 });
+
+test('closing a dead split tab for an artifact already live in another group prunes the pending entry and stops tabWatch', async () => {
+  const fixture = await parentFolderPanel();
+  fixture.controller.dispose();
+  await fixture.ctx.globalState.update(KEY, {
+    'mock-session': { at: Date.now(), panels: [editorEntry(fixture.artifact, 1), editorEntry(fixture.artifact, 2)] }
+  });
+  const { controller, tabGroups } = restart(fixture, [
+    { viewColumn: 1, tabs: [editorTab(fixture.artifact, true)] },
+    { viewColumn: 2, tabs: [editorTab(fixture.artifact, false), textTab(path.join(fixture.root, 'train.py'), true)] }
+  ]);
+  const [behind] = tabGroups[1].tabs;
+  assert.equal(await controller.recoverAfterRestart(), 1, 'front split tab recovers');
+  assert.ok(vscode.__tabListeners() > 0, 'tabWatch stays active while dead split tab remains behind');
+
+  await vscode.window.tabGroups.close(behind);
+  await h.waitFor(() => vscode.__tabListeners() === 0, 'closing the dead split tab did not drop the phantom pending entry and stop tabWatch');
+});

@@ -62,16 +62,24 @@ def survey() -> Tuple[Dict[str, str], List[str]]:
 
 def sync(quiet: bool = False) -> int:
     src = source_hashes()
-    if not src:
-        print(
-            "sync-assets: FAIL no bundle in webview/dist — run `npm run build` in webview/",
-            file=sys.stderr,
-        )
+    missing = [name for name in ASSETS if name not in src]
+    if missing:
+        if not src:
+            print(
+                "sync-assets: FAIL no bundle in webview/dist — run `npm run build` in webview/",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                "sync-assets: FAIL missing source in webview/dist: %s — run `npm run build` in webview/"
+                % ", ".join(missing),
+                file=sys.stderr,
+            )
         return 1
     copied = 0
     for target_dir in TARGET_DIRS:
         os.makedirs(target_dir, exist_ok=True)
-        for name in src:
+        for name in ASSETS:
             source = os.path.join(SOURCE_DIR, name)
             target = os.path.join(target_dir, name)
             if os.path.isfile(target) and sha256_of(target) == src[name]:
@@ -85,9 +93,6 @@ def sync(quiet: bool = False) -> int:
             "sync-assets: %d file(s) copied into %d target(s)"
             % (copied, len(TARGET_DIRS))
         )
-        missing = [n for n in ASSETS if n not in src]
-        if missing:
-            print("sync-assets: WARNING no source for %s" % ", ".join(missing), file=sys.stderr)
     return 0
 
 

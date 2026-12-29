@@ -613,3 +613,277 @@ test('with VS Code\'s screen-reader class a selection is announced by its claim,
     plain.app.destroy();
   }
 });
+
+test('ShortcutSheet and Refine modals keep Tab trapped and block canvas shortcuts even after focus blurs to body', async () => {
+  const ctx = await mount(doc(), { width: 1440 });
+  try {
+    const canvas = $(ctx, '.mlv-canvas');
+    canvas.focus();
+
+    // 1. ShortcutSheet (?): tabIndex=-1 on panel, blurred body keeps Tab inside and blocks canvas keys.
+    keydown(ctx, canvas, '?');
+    const sheetPanel = $(ctx, '.mlv-sheet__panel');
+    assert.equal(ctx.app.sheet.open, true);
+    assert.equal(sheetPanel.tabIndex, -1);
+
+    ctx.document.activeElement.blur();
+    assert.equal(ctx.document.activeElement, ctx.document.body);
+    keydown(ctx, ctx.document.body, 'r');
+    keydown(ctx, ctx.document.body, '1');
+    keydown(ctx, ctx.document.body, 'ArrowRight');
+    assert.equal(ctx.app.walk.active, false, 'canvas walk key blocked behind ShortcutSheet');
+    assert.deepEqual(Array.from(ctx.app.getState().filters.severities), ['low', 'medium', 'high'], 'severity filter key blocked');
+    assert.equal(ctx.app.getState().selection, null, 'arrow selection blocked');
+
+    keydown(ctx, ctx.document.body, 'Tab');
+    assert.ok(sheetPanel.contains(ctx.document.activeElement), 'Tab from body returns focus inside ShortcutSheet');
+    sheetPanel.focus();
+    keydown(ctx, sheetPanel, 'Tab', { shiftKey: true });
+    assert.ok(sheetPanel.contains(ctx.document.activeElement) && ctx.document.activeElement !== sheetPanel, 'Shift+Tab on panel wraps inside');
+    ctx.document.activeElement.blur();
+    keydown(ctx, ctx.document.body, 'Escape');
+    assert.equal(ctx.app.sheet.open, false);
+    assert.equal(ctx.document.activeElement, canvas, 'Escape restores focus to opener');
+
+    // 2. Refine… popover: same guarantees.
+    const refine = $(ctx, '.mlv-workflow__refine');
+    refine.focus();
+    refine.click();
+    const composer = $(ctx, '.mlv-workflow__composer');
+    assert.equal(composer.hidden, false);
+    assert.equal(composer.tabIndex, -1);
+
+    ctx.document.activeElement.blur();
+    assert.equal(ctx.document.activeElement, ctx.document.body);
+    keydown(ctx, ctx.document.body, 'r');
+    keydown(ctx, ctx.document.body, '1');
+    keydown(ctx, ctx.document.body, 'ArrowRight');
+    assert.equal(ctx.app.walk.active, false, 'canvas walk key blocked behind Refine popover');
+    assert.deepEqual(Array.from(ctx.app.getState().filters.severities), ['low', 'medium', 'high']);
+    assert.equal(ctx.app.getState().selection, null);
+
+    keydown(ctx, ctx.document.body, 'Tab', { shiftKey: true });
+    assert.ok(composer.contains(ctx.document.activeElement), 'Shift+Tab from body returns focus inside Refine');
+    composer.focus();
+    keydown(ctx, composer, 'Tab', { shiftKey: true });
+    assert.ok(composer.contains(ctx.document.activeElement) && ctx.document.activeElement !== composer);
+    ctx.document.activeElement.blur();
+    keydown(ctx, ctx.document.body, 'Escape');
+    assert.equal(composer.hidden, true);
+    assert.equal(ctx.document.activeElement, refine, 'Escape restores focus to Refine button');
+  } finally {
+    ctx.app.destroy();
+  }
+});
+
+test('Rail.captureFocus matches special-character IDs safely and never restores across tabs, and phase lane treeitems omit aria-expanded', async () => {
+  const special = doc();
+  special.findings[0].id = 'f:amp.1-x';
+  const ctx = await mount(special, { width: 1440 });
+  try {
+    // Non-collapsible phase lane treeitems omit aria-expanded, while ArrowRight still enters children.
+    ctx.app.setRailTab('outline');
+    const laneItem = $(ctx, '[data-outline-lane="ph-data"]');
+    assert.equal(laneItem.getAttribute('aria-expanded'), null);
+    laneItem.focus();
+    keydown(ctx, laneItem, 'ArrowRight');
+    assert.equal(ctx.document.activeElement.getAttribute('data-outline-id'), 'load');
+
+    // Focus on a Findings row with special characters survives re-render without selector injection.
+    ctx.app.setRailTab('issues');
+    const row = $(ctx, '.mlv-rail__panel:not([hidden]) [role="option"][data-issue-id="f:amp.1-x"]');
+    assert.ok(row);
+    row.focus();
+    ctx.bridge.send({ v: 1, type: 'stale', files: [{ path: 'train.py', reason: 'changed' }] });
+    const after = $(ctx, '.mlv-rail__panel:not([hidden]) [role="option"][data-issue-id="f:amp.1-x"]');
+    assert.equal(ctx.document.activeElement, after, 'focus restored to matching option after re-render');
+
+    // Switching tabs to Selection does not restore focus onto a non-option [data-issue-id] container,
+    // and lands focus on the newly shown Selection tabpanel instead of dropping to document.body.
+    ctx.app.select({ kind: 'node', id: 'step' }, { showClaim: true });
+    assert.equal(tab(ctx), 'inspector');
+    const inspIssue = $(ctx, '.mlv-rail__panel:not([hidden]) .mlv-insp__issue[data-issue-id="f:amp.1-x"]');
+    assert.ok(inspIssue, 'Selection pane renders the related finding container');
+    assert.notEqual(ctx.document.activeElement, inspIssue);
+    assert.notEqual(inspIssue.getAttribute('tabindex'), '0');
+    assert.equal(ctx.document.activeElement, ctx.document.querySelector('[role="tabpanel"][data-tab="inspector"]'));
+  } finally {
+    ctx.app.destroy();
+  }
+});
+
+test('docked rail grip publishes ARIA width values and long About questions keep Label in Name', async () => {
+  const longQuestion = 'How does the training loop schedule learning rates, gradient clipping, mixed precision scaling, checkpoint persistence, and distributed synchronization across workers? '.repeat(3);
+  const ctx = await mount(doc({ request: { question: longQuestion, scope: 'train.py', entrypoints: ['train.py'] } }), { width: 1440 });
+  try {
+    const grip = $(ctx, '.mlv-rail__grip');
+    assert.equal(grip.getAttribute('role'), 'separator');
+    assert.equal(grip.getAttribute('aria-orientation'), 'vertical');
+    assert.equal(grip.getAttribute('aria-valuemin'), '280');
+    assert.equal(grip.getAttribute('aria-valuemax'), '540', 'clamped by panel width minus canvas floor');
+    assert.equal(grip.getAttribute('aria-valuenow'), '360');
+    assert.equal(grip.getAttribute('aria-valuetext'), '360 pixels wide');
+    keydown(ctx, grip, 'ArrowLeft');
+    assert.equal(grip.getAttribute('aria-valuenow'), '376');
+    assert.equal(grip.getAttribute('aria-valuetext'), '376 pixels wide');
+
+    const more = $(ctx, '.mlv-about__more');
+    assert.ok(more);
+    assert.equal(more.textContent, 'Show all');
+    assert.equal(more.getAttribute('aria-label'), 'Show all of the question');
+    more.click();
+    assert.equal(more.textContent, 'Show less');
+    assert.equal(more.getAttribute('aria-label'), 'Show less of the question');
+    more.click();
+    assert.equal(more.textContent, 'Show all');
+    assert.equal(more.getAttribute('aria-label'), 'Show all of the question');
+  } finally {
+    ctx.app.destroy();
+  }
+});
+
+test('arrow navigation onto an expanded group focuses its header, exposes labelOf, and routes Enter and Space to that group', async () => {
+  const grpDoc = {
+    workflowVersion: '1.0',
+    title: 'Arrow onto group',
+    producer: { kind: 'host-llm', host: 'claude-code', model: 'fixture-model' },
+    revision: { id: 'grp-r1' },
+    request: { question: 'q', scope: 's' },
+    phases: [{ id: 'p0', label: 'Phase 0' }, { id: 'p1', label: 'Phase 1' }],
+    nodes: [
+      { id: 'leaf', label: 'Lead step', phase: 'p0', basis: 'observed', evidence: ['e1'] },
+      { id: 'grp', label: 'Target group', phase: 'p1', kind: 'group', basis: 'observed', evidence: ['e2'] },
+      { id: 'child', label: 'Inner step', phase: 'p1', parent: 'grp', basis: 'observed', evidence: ['e2'] },
+    ],
+    edges: [{ id: 'c0', source: 'leaf', target: 'child', label: 'flows', basis: 'observed', evidence: ['e1'] }],
+    findings: [],
+    evidence: [
+      { id: 'e1', file: 'data.py', line: 3, endLine: 4, quote: 'load()' },
+      { id: 'e2', file: 'train.py', line: 9, endLine: 9, quote: 'opt.step()' },
+    ],
+    coverage: { status: 'scoped', summary: 'scoped', inspectedFiles: ['data.py', 'train.py'], limitations: [] },
+  };
+  const ctx = await mount(grpDoc, { width: 1440 });
+  try {
+    const leafEl = card(ctx, 'leaf');
+    const grpHeader = card(ctx, 'grp').querySelector('.mlv-group__header');
+    assert.ok(grpHeader, 'expanded group has focusable header');
+
+    ctx.app.select({ kind: 'node', id: 'leaf' });
+    leafEl.focus();
+    assert.equal(ctx.document.activeElement, leafEl);
+
+    // Move across to the expanded group (ArrowDown or ArrowRight depending on layout axis).
+    const leafBox = ctx.app.view.frame.boxes.get('leaf');
+    const grpBox = ctx.app.view.frame.boxes.get('grp');
+    const dir = Math.abs(grpBox.x - leafBox.x) >= Math.abs(grpBox.y - leafBox.y)
+      ? (grpBox.x >= leafBox.x ? 'ArrowRight' : 'ArrowLeft')
+      : (grpBox.y >= leafBox.y ? 'ArrowDown' : 'ArrowUp');
+    keydown(ctx, leafEl, dir);
+    assert.deepEqual(JSON.parse(JSON.stringify(ctx.app.selection)), { kind: 'node', id: 'grp' });
+    assert.equal(ctx.document.activeElement, grpHeader, 'focus moved onto the expanded group header');
+    const label = ctx.app.view.labelOf('grp');
+    assert.ok(label && label.includes('Target group'), `labelOf returned expanded group label: ${label}`);
+    assert.equal(label, grpHeader.getAttribute('aria-label'));
+
+    keydown(ctx, grpHeader, 'Enter');
+    const opened = ctx.bridge.posted.findLast((m) => m.type === 'openLocation');
+    assert.ok(opened, 'Enter posted openLocation');
+    assert.equal(opened.file, 'train.py', 'Enter opened the group location rather than the prior leaf');
+
+    keydown(ctx, grpHeader, ' ');
+    assert.equal(ctx.app.getState().collapsed.includes('grp'), true, 'Space collapsed the target group');
+  } finally {
+    ctx.app.destroy();
+  }
+});
+
+test('pressing ? while focus is inside the open ShortcutSheet toggles it closed', async () => {
+  const ctx = await mount(doc(), { width: 1440 });
+  try {
+    const canvas = $(ctx, '.mlv-canvas');
+    canvas.focus();
+    keydown(ctx, canvas, '?');
+    assert.equal(ctx.app.sheet.open, true);
+    const closeBtn = ctx.document.activeElement;
+    assert.ok($(ctx, '.mlv-sheet').contains(closeBtn));
+    const ev = keydown(ctx, closeBtn, '?');
+    assert.equal(ev.defaultPrevented, true);
+    assert.equal(ctx.app.sheet.open, false, '? closes open ShortcutSheet from inside');
+    assert.equal(ctx.document.activeElement, canvas, 'focus returns to opener');
+  } finally {
+    ctx.app.destroy();
+  }
+});
+
+test('Legend stops Enter, Space, and wheel events from leaking to canvas handlers while Escape still closes it', async () => {
+  const grpDoc = {
+    workflowVersion: '1.0',
+    title: 'Legend isolation',
+    producer: { kind: 'host-llm', host: 'codex' },
+    revision: { id: 'leg-r1' },
+    request: { question: 'q', scope: 's' },
+    phases: [{ id: 'p0', label: 'Phase 0' }],
+    nodes: [
+      { id: 'grp', label: 'Group', phase: 'p0', kind: 'group', basis: 'observed', evidence: ['e1'] },
+      { id: 'child', label: 'Child', phase: 'p0', parent: 'grp', basis: 'observed', evidence: ['e1'] },
+    ],
+    edges: [],
+    findings: [],
+    evidence: [{ id: 'e1', file: 'train.py', line: 1, endLine: 1, quote: 'fit()' }],
+    coverage: { status: 'scoped', summary: 'scoped', inspectedFiles: ['train.py'], limitations: [] },
+  };
+  const ctx = await mount(grpDoc, { width: 1440 });
+  try {
+    ctx.app.select({ kind: 'node', id: 'child' });
+    ctx.app.setLegend(true);
+    const closeBtn = $(ctx, '.mlv-legend__close');
+    const body = $(ctx, '.mlv-legend__body');
+    assert.ok(closeBtn && body);
+    closeBtn.focus();
+
+    const enterEv = keydown(ctx, closeBtn, 'Enter');
+    assert.equal(enterEv.defaultPrevented, false, 'Enter on Legend close is not cancelled by canvas');
+    assert.equal(ctx.bridge.posted.some((m) => m.type === 'openLocation'), false, 'Enter inside Legend does not open selected source');
+
+    const spaceEv = keydown(ctx, closeBtn, ' ');
+    assert.equal(spaceEv.defaultPrevented, false, 'Space on Legend close is not cancelled by canvas');
+    assert.equal(ctx.app.getState().collapsed.includes('grp'), false, 'Space inside Legend does not collapse selected group');
+
+    const vpBefore = { ...ctx.app.view.viewport.vp };
+    const wheelEv = new ctx.window.WheelEvent('wheel', { bubbles: true, cancelable: true, deltaY: 120 });
+    body.dispatchEvent(wheelEv);
+    assert.equal(wheelEv.defaultPrevented, false, 'wheel inside Legend body is not cancelled by canvas zoom');
+    assert.deepEqual({ ...ctx.app.view.viewport.vp }, vpBefore, 'wheel inside Legend does not zoom or pan canvas');
+
+    keydown(ctx, closeBtn, 'Escape');
+    assert.equal(ctx.app.legend.open, false, 'Escape still bubbles to close Legend');
+  } finally {
+    ctx.app.destroy();
+  }
+});
+
+test('activating a cross-tab About change link focuses the Selection tabpanel instead of dropping to document.body', async () => {
+  const prev = doc();
+  prev.revision = { id: 'r1' };
+  const next = doc();
+  next.revision = { id: 'r2', parent: 'r1' };
+  next.nodes[0].label = 'Load batches (updated)';
+
+  const ctx = await mount(prev, { width: 1440 });
+  try {
+    ctx.bridge.send({ v: 1, type: 'workflow', document: next, previous: prev });
+    ctx.app.showAbout({ focus: true });
+    assert.equal(tab(ctx), 'about');
+    const link = $(ctx, '.mlv-about__changelink');
+    assert.ok(link, 'precondition: About tab lists a change link');
+    link.focus();
+    assert.equal(ctx.document.activeElement, link);
+    link.click();
+    assert.equal(tab(ctx), 'inspector', 'change link switches to Selection tab');
+    const selPanel = ctx.document.querySelector('[role="tabpanel"][data-tab="inspector"]');
+    assert.equal(ctx.document.activeElement, selPanel, 'focus lands on the Selection tabpanel instead of document.body');
+  } finally {
+    ctx.app.destroy();
+  }
+});

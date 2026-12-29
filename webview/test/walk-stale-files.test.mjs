@@ -169,3 +169,87 @@ test('a block the host gave for unsaved edits stays when the same file then leav
     ctx.app.destroy();
   }
 });
+
+test('a host-cancelled walk open exits opening state and a file turning stale invalidates a done highlight claim', async () => {
+  const ctx = await mount(smallDoc());
+  try {
+    press(ctx, 'r');
+    ctx.app.walk.setFilter('all');
+    walkTo(ctx, 'load', 'k');
+    ctx.app.walk.flushOpen();
+    const firstOpen = opens(ctx).at(-1);
+    assert.equal($(ctx, '.mlv-quote.is-walk').getAttribute('data-walk-status'), 'opening');
+    // Host cancels the active walk open (e.g. a watched file changed in flight).
+    answer(ctx, firstOpen, 'cancelled');
+    assert.equal($(ctx, '.mlv-quote.is-walk').getAttribute('data-walk-status'), 'idle');
+    assert.equal($(ctx, '.mlv-walkbar__editortext').textContent, 'Enter shows data.py · lines 3–4 in the editor beside.');
+
+    // Reopen and complete normally, then the walked file changes on disk.
+    press(ctx, 'Enter');
+    answer(ctx, opens(ctx).at(-1), 'done');
+    assert.equal($(ctx, '.mlv-quote.is-walk').getAttribute('data-walk-status'), 'done');
+    ctx.bridge.send({ v: 1, type: 'stale', files: [{ path: 'data.py', reason: 'changed' }] });
+    assert.equal($(ctx, '.mlv-quote.is-walk').getAttribute('data-walk-status'), 'blocked');
+    assert.equal($(ctx, '.mlv-walkbar__editortext').textContent, 'data.py: changed since publishing; not opened.');
+    assert.equal($(ctx, '.mlv-walkbar__editoricon').hidden, false);
+  } finally {
+    ctx.app.destroy();
+  }
+});
+
+test('same-revision workflow refresh carrying updated stale files reconciles walk claim, status, and empty list', async () => {
+  const doc = smallDoc();
+  const ctx = await mount(doc);
+  try {
+    // (a) Active 'changed' walk drops current claim's file (data.py) while train.py stays stale.
+    ctx.bridge.send({ v: 1, type: 'stale', files: [{ path: 'data.py', reason: 'changed' }, { path: 'train.py', reason: 'changed' }] });
+    assert.equal(ctx.app.walk.start('changed'), true);
+    const initial = plain(ctx.app.walk.current());
+    assert.ok(initial && initial.id === 'load' || initial.id === 'f-whole' || initial.id === 'aug', 'walk starts on a data.py claim');
+    // Move to 'load' (cites only data.py).
+    walkTo(ctx, 'load', 'j');
+    const clearsBefore = ctx.bridge.posted.filter((m) => m.type === 'walk' && m.state === 'clear').length;
+
+    // Host sends postWorkflow(same revision, stale: [train.py]) followed by matching postStale([train.py]).
+    const refreshed = { ...smallDoc(), verification: { publishedAt: '2026-10-02T00:00:00Z', files: { 'data.py': 'a'.repeat(64), 'train.py': 'b'.repeat(64) } } };
+    ctx.bridge.send({ v: 1, type: 'workflow', document: refreshed, stale: [{ path: 'train.py', reason: 'changed' }] });
+    ctx.bridge.send({ v: 1, type: 'stale', files: [{ path: 'train.py', reason: 'changed' }] });
+
+    const clearsAfter = ctx.bridge.posted.filter((m) => m.type === 'walk' && m.state === 'clear').length;
+    assert.ok(clearsAfter > clearsBefore, 'moving off dropped claim posts walk clear');
+    const afterClaim = plain(ctx.app.walk.current());
+    assert.notEqual(afterClaim.id, 'load', 'walk advanced off the restored data.py claim');
+    eq(ctx.app.getState().selection, afterClaim, 'selection matches current walk claim');
+    assert.ok($(ctx, '.mlv-quote.is-walk'), 'Selection pane highlights current walk quote');
+    press(ctx, 'j');
+    assert.notEqual(plain(ctx.app.walk.current()).id, afterClaim.id, 'j advances from the reconciled claim');
+
+    // (b) Same-revision workflow refresh transitions current walked file 'changed' -> 'missing' and 'done' -> 'changed'.
+    ctx.app.walk.setFilter('all');
+    walkTo(ctx, 'step', 'j');
+    ctx.app.walk.flushOpen();
+    answer(ctx, opens(ctx).at(-1), 'blocked', { reason: 'changed', message: 'train.py changed after o1; not opened.' });
+    ctx.bridge.send({ v: 1, type: 'workflow', document: refreshed, stale: [{ path: 'train.py', reason: 'missing' }] });
+    ctx.bridge.send({ v: 1, type: 'stale', files: [{ path: 'train.py', reason: 'missing' }] });
+    assert.equal($(ctx, '.mlv-walkbar__editortext').textContent, 'Quote 1 of 2: train.py: file missing; not opened.');
+
+    // Restore train.py, complete an open ('done'), then refresh with train.py 'changed' again.
+    ctx.bridge.send({ v: 1, type: 'workflow', document: refreshed, stale: [] });
+    ctx.bridge.send({ v: 1, type: 'stale', files: [] });
+    press(ctx, 'Enter');
+    answer(ctx, opens(ctx).at(-1), 'done');
+    assert.equal($(ctx, '.mlv-quote.is-walk').getAttribute('data-walk-status'), 'done');
+    ctx.bridge.send({ v: 1, type: 'workflow', document: refreshed, stale: [{ path: 'train.py', reason: 'changed' }] });
+    ctx.bridge.send({ v: 1, type: 'stale', files: [{ path: 'train.py', reason: 'changed' }] });
+    assert.equal($(ctx, '.mlv-quote.is-walk').getAttribute('data-walk-status'), 'blocked');
+    assert.equal($(ctx, '.mlv-walkbar__editortext').textContent, 'Quote 1 of 2: train.py: changed since publishing; not opened.');
+
+    // (c) Same-revision refresh leaving the walk list empty exits cleanly via stop(false).
+    const emptySameRev = { ...refreshed, nodes: [], edges: [], findings: [] };
+    ctx.bridge.send({ v: 1, type: 'workflow', document: emptySameRev, stale: [] });
+    assert.equal(ctx.app.walk.active, false, 'walk stops cleanly when same-revision refresh leaves no claims');
+    assert.equal($(ctx, '.mlv-walkbar').hidden, true);
+  } finally {
+    ctx.app.destroy();
+  }
+});

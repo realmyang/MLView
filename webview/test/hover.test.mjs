@@ -536,3 +536,214 @@ test('a hover dims nothing; only focus mode dims, and makes the dimmed cards ine
   assert.equal(focusing.opacity, '.22');
   assert.equal(focusing['pointer-events'], 'none');
 });
+
+test('selecting a finding while focus mode is latched stops the old stream, collapses its trunk, allows card hovers, and resumes focus on clear', async () => {
+  const doc = reachWorkflow();
+  doc.findings = [{ id: 'f-sink', title: 'Sink warning', message: 'Check sink', severity: 'medium', nodeIds: ['sink'], basis: 'observed', evidence: ['e'] }];
+  const ctx = await mountReach(doc);
+  const bundle = ctx.document.querySelector('.mlv-bundle[data-bundle-id="bundle:prep>train"]');
+  ctx.app.select({ kind: 'node', id: 'next' });
+  ctx.app.view.toggleFocusMode(ctx.app.selection);
+  assert.equal(ctx.canvas.classList.contains('is-focusing'), true);
+  assert.equal(bundle.classList.contains('is-expanded'), true);
+
+  // Selecting a finding suspends focus lighting/streaming and restores hover on the un-dimmed canvas.
+  ctx.app.select({ kind: 'issue', id: 'f-sink' });
+  assert.equal(ctx.canvas.classList.contains('is-focusing'), false);
+  assert.deepEqual(ctx.litEdges(), []);
+  assert.deepEqual(ctx.flowing(), []);
+  assert.equal(bundle.classList.contains('is-expanded'), false);
+  ctx.app.view.setHover('mid');
+  assert.equal(ctx.canvas.classList.contains('is-tracing'), true);
+  assert.deepEqual(ctx.litNodes(), ['mid', 'next', 'src']);
+  assert.equal(ctx.document.querySelector('.mlv-tooltip').hidden, false);
+
+  // Clearing selection resumes focus mode cleanly and clears the temporary hover.
+  ctx.app.clearSelection();
+  assert.equal(ctx.canvas.classList.contains('is-focusing'), true);
+  assert.equal(ctx.canvas.classList.contains('is-tracing'), false);
+  assert.equal(bundle.classList.contains('is-expanded'), true);
+  assert.equal(ctx.document.querySelector('.mlv-tooltip').hidden, true);
+  ctx.app.destroy();
+});
+
+test('moving the pointer over an open Legend never hovers underlying cables or opens an edge tooltip', async () => {
+  const ctx = await mountReach();
+  ctx.app.setLegend(true);
+  const legend = ctx.document.querySelector('.mlv-legend');
+  assert.equal(legend.hidden, false);
+  const route = ctx.app.view.routes[0];
+  assert.ok(route && route.points.length >= 2);
+  const pt = route.points[0];
+  const vp = ctx.app.view.viewport.vp;
+  ctx.canvas.getBoundingClientRect = () => ({ left: 0, top: 0, right: 1200, bottom: 800, width: 1200, height: 800, x: 0, y: 0 });
+  const target = legend.querySelector('.mlv-legend__body') || legend;
+  target.dispatchEvent(new ctx.window.MouseEvent('pointermove', {
+    bubbles: true,
+    clientX: pt.x * vp.zoom + vp.x,
+    clientY: pt.y * vp.zoom + vp.y,
+  }));
+  await wait(450);
+  assert.equal(ctx.document.querySelector('.mlv-edge.is-hover'), null);
+  assert.equal(ctx.document.querySelector('.mlv-tooltip').hidden, true);
+  ctx.app.destroy();
+});
+
+test('collapsing a group with a selected child transfers selection and aria-activedescendant to the group card, and selecting an edge clears aria-activedescendant', async () => {
+  const ctx = await mount();
+  try {
+    ctx.app.select({ kind: 'node', id: 'step' });
+    const stepEl = ctx.document.querySelector('[data-node-id="step"]');
+    assert.equal(ctx.canvas.getAttribute('aria-activedescendant'), stepEl.id);
+
+    ctx.app.view.toggleCollapse('loop');
+    const loopEl = ctx.document.querySelector('[data-node-id="loop"]');
+    assert.ok(loopEl && loopEl.isConnected);
+    assert.equal(loopEl.classList.contains('is-selected'), true, 'collapsed ancestor takes .is-selected');
+    assert.equal(ctx.canvas.getAttribute('aria-activedescendant'), loopEl.id, 'aria-activedescendant points to connected collapsed group card');
+    assert.equal(ctx.document.getElementById(ctx.canvas.getAttribute('aria-activedescendant')), loopEl);
+
+    ctx.app.select({ kind: 'edge', id: 'a' });
+    assert.equal(ctx.canvas.hasAttribute('aria-activedescendant'), false, 'selecting an edge clears aria-activedescendant');
+  } finally {
+    ctx.app.destroy();
+  }
+});
+
+test('turning focus mode off while an edge is selected preserves the edge latched flow', async () => {
+  const ctx = await mountReach();
+  try {
+    ctx.app.select({ kind: 'node', id: 'next' });
+    ctx.app.view.toggleFocusMode(ctx.app.selection);
+    assert.equal(ctx.canvas.classList.contains('is-focusing'), true);
+
+    ctx.app.select({ kind: 'edge', id: 'z' });
+    const edgeEl = ctx.document.querySelector('.mlv-edge[data-edge-id="z"]');
+    assert.equal(edgeEl.classList.contains('is-flowing--pulse'), true, 'precondition: selecting edge latches pulse flow');
+    ctx.app.view.toggleFocusMode(ctx.app.selection);
+    assert.equal(ctx.canvas.classList.contains('is-focusing'), false);
+    assert.equal(edgeEl.classList.contains('is-flowing--pulse'), true, 'selected edge retains latched pulse flow after focus mode turns off');
+    assert.equal(ctx.app.view.flow.controller.flowing, true);
+  } finally {
+    ctx.app.destroy();
+  }
+});
+
+test('opening Phase Overview, Legend, or Shortcuts cancels pending node and edge hover timers', async () => {
+  const ctx = await mountReach();
+  try {
+    const card = ctx.card('mid');
+    const tooltip = ctx.document.querySelector('.mlv-tooltip');
+    // 1. Node hover timer pending -> open Phase Overview -> timer must not fire over overview.
+    ctx.pointer('pointerenter', card);
+    ctx.app.toggleOverview();
+    assert.equal(ctx.app.view.overviewOpen, true);
+    await wait(450);
+    assert.equal(tooltip.hidden, true, 'pending node tooltip does not appear over overview');
+    assert.equal(ctx.canvas.classList.contains('is-tracing'), false, 'pending node trace does not activate under overview');
+    // Moving over the card while overview is open must also not start a new hover timer.
+    ctx.pointer('pointerenter', card);
+    await wait(450);
+    assert.equal(tooltip.hidden, true);
+    assert.equal(ctx.canvas.classList.contains('is-tracing'), false);
+    ctx.app.toggleOverview();
+
+    // 2. Node hover timer pending -> open Legend -> timer cancelled.
+    ctx.pointer('pointerenter', card);
+    ctx.app.setLegend(true);
+    await wait(450);
+    assert.equal(tooltip.hidden, true, 'pending node tooltip does not appear over Legend');
+    assert.equal(ctx.canvas.classList.contains('is-tracing'), false);
+    ctx.app.setLegend(false);
+
+    // 3. Edge hover timer pending -> open Shortcuts -> timer cancelled.
+    const route = ctx.app.view.routes[0];
+    assert.ok(route && route.points.length >= 2);
+    const pt = route.points[0];
+    const vp = ctx.app.view.viewport.vp;
+    ctx.canvas.getBoundingClientRect = () => ({ left: 0, top: 0, right: 1200, bottom: 800, width: 1200, height: 800, x: 0, y: 0 });
+    ctx.canvas.dispatchEvent(new ctx.window.MouseEvent('pointermove', {
+      bubbles: true,
+      clientX: pt.x * vp.zoom + vp.x,
+      clientY: pt.y * vp.zoom + vp.y,
+    }));
+    ctx.app.toggleShortcuts(true);
+    await wait(450);
+    assert.equal(tooltip.hidden, true, 'pending edge tooltip does not appear over Shortcuts');
+    assert.equal(ctx.document.querySelector('.mlv-edge.is-hover'), null);
+    ctx.app.toggleShortcuts(false);
+  } finally {
+    ctx.app.destroy();
+  }
+});
+
+test('suspending focus mode while hovering another card drops hover and leaves no unlit flow or expanded bundles', async () => {
+  const doc = reachWorkflow();
+  doc.findings = [{ id: 'f-sink', title: 'Sink risk', message: 'm', severity: 'high', nodeIds: ['sink'], basis: 'observed', evidence: ['e'] }];
+  const ctx = await mountReach(doc);
+  try {
+    const bundle = ctx.document.querySelector('.mlv-bundle[data-bundle-id="bundle:prep>train"]');
+    assert.ok(bundle);
+    ctx.app.select({ kind: 'node', id: 'summary' });
+    ctx.app.view.toggleFocusMode(ctx.app.selection);
+    assert.equal(ctx.canvas.classList.contains('is-focusing'), true);
+
+    // Hover a card outside focus lighting while focus mode is latched, then suspend focus via a finding selection.
+    ctx.app.view.setHover('mid');
+    assert.equal(ctx.app.view.emphasis.hoverNodeId, 'mid');
+    ctx.app.select({ kind: 'issue', id: 'f-sink' });
+    assert.equal(ctx.app.view.emphasis.hoverNodeId, null, 'suspending focus drops stashed hover');
+    assert.deepEqual(ctx.flowing(), [], 'no unlit direct hover stream runs after suspending focus');
+    assert.deepEqual(ctx.litEdges(), []);
+    assert.equal(bundle.classList.contains('is-expanded'), false, 'unrelated cross-lane trunk stays folded');
+  } finally {
+    ctx.app.destroy();
+  }
+});
+
+test('hovering a keyboard-focused non-last edge preserves DOM focus and blurring keeps hover while pointer owns it', async () => {
+  const ctx = await mountReach();
+  try {
+    const edgeGroup = ctx.document.querySelector('.mlv-edges');
+    const edges = Array.from(edgeGroup.querySelectorAll('.mlv-edge[data-edge-id]'));
+    assert.ok(edges.length >= 2, 'precondition: multiple rendered edges');
+    const first = edges[0];
+    const edgeId = first.getAttribute('data-edge-id');
+    const route = ctx.app.view.routes.find((r) => r.id === edgeId);
+    assert.ok(route && first !== edgeGroup.lastChild);
+
+    const hit = first.querySelector('.mlv-edge__hit');
+    hit.focus();
+    assert.equal(ctx.document.activeElement, hit);
+    assert.equal(first.classList.contains('is-hover'), true);
+
+    // Entering hover on the focused non-last edge must not reparent it or drop DOM focus.
+    ctx.app.view.edgeHover.enter(route);
+    assert.equal(ctx.document.activeElement, hit, 'hovering a focused edge keeps DOM focus');
+    assert.notEqual(edgeGroup.lastChild, first, 'focused edge is not reparented while focused');
+    assert.equal(first.classList.contains('is-hover'), true);
+
+    // Leaving or dropping pointer hover while the edge still holds DOM focus keeps .is-hover and pulse flow.
+    ctx.app.view.edgeHover.leave(route);
+    await wait(220);
+    assert.equal(ctx.document.activeElement, hit);
+    assert.equal(first.classList.contains('is-hover'), true, 'pointer leave preserves .is-hover while edge is focused');
+    assert.equal(first.classList.contains('is-flowing--pulse'), true, 'pointer leave preserves pulse flow while edge is focused');
+
+    ctx.app.view.edgeHover.enter(route);
+    ctx.app.view.edgeHover.drop();
+    assert.equal(first.classList.contains('is-hover'), true, 'edgeHover.drop preserves .is-hover while edge is focused');
+    assert.equal(first.classList.contains('is-flowing--pulse'), true, 'edgeHover.drop preserves pulse flow while edge is focused');
+
+    // Blurring the edge while the pointer still owns it keeps .is-hover until pointer leaves.
+    ctx.app.view.edgeHover.enter(route);
+    hit.blur();
+    assert.equal(first.classList.contains('is-hover'), true, 'blur preserves .is-hover while edgeHover owns route');
+    ctx.app.view.edgeHover.leave(route);
+    await wait(220);
+    assert.equal(first.classList.contains('is-hover'), false, 'leaving hover removes .is-hover');
+    assert.equal(ctx.app.view.flow.controller.flowing, false, 'flow stops once neither focused nor hovered');
+  } finally {
+    ctx.app.destroy();
+  }
+});

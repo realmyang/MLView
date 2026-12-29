@@ -19,6 +19,7 @@
  */
 
 import { stampPhase } from './phase.js';
+import { edgeKindClass } from './edges.js';
 import { svg } from '../dom.js';
 import type { EdgeBundle } from '../layout/bundles.js';
 import type { Severity } from '../types.js';
@@ -50,7 +51,7 @@ export function bundleTitle(v: BundleVisual): string {
 
 export function buildBundle(v: BundleVisual): SVGElement {
   const b = v.bundle;
-  const kind = b.kinds.length === 1 ? b.kinds[0] : 'mixed';
+  const kind = b.kinds.length === 1 ? edgeKindClass(b.kinds[0]) : 'mixed';
   const g = svg('g', {
     class: 'mlv-bundle mlv-bundle--' + kind,
     'data-bundle-id': b.id,

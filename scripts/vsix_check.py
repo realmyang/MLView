@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
+import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
 from typing import NamedTuple
@@ -52,8 +52,6 @@ FRESHNESS = (
 SKIP_MESSAGE = "SKIP: bundle freshness not compared (--payload-only)"
 # The asset that makes a marketplace and VS Code show the changelog, as the package's manifest names it.
 CHANGELOG_ASSET = ("Microsoft.VisualStudio.Services.Content.Changelog", "extension/changelog.md")
-TAG = re.compile(rb"<(Asset|Default)\b([^>]*)>")
-ATTRIBUTE = re.compile(rb"([\w:.-]+)\s*=\s*\"([^\"]*)\"")
 
 
 class Result(NamedTuple):
@@ -79,10 +77,31 @@ def development_marks(bundle: bytes) -> list[str]:
     return marks
 
 
-def elements(xml: bytes, tag: bytes) -> list[dict[str, str]]:
-    """The attributes of each element of that name in one of the package's XML files."""
-    return [{name.decode(): value.decode("utf-8", "replace") for name, value in ATTRIBUTE.findall(rest)}
-            for found, rest in TAG.findall(xml) if found == tag]
+def _local_name(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1]
+
+
+def elements(xml: bytes, tag: str) -> list[dict[str, str]] | None:
+    """Attributes of each element with local name ``tag``, or None if non-empty XML is malformed."""
+    if not xml.strip():
+        return []
+    try:
+        root = ET.fromstring(xml)
+    except ET.ParseError:
+        return None
+    return [dict(elem.attrib) for elem in root.iter() if _local_name(elem.tag) == tag]
+
+
+def _valid_custom_editor(editor: object) -> bool:
+    if not isinstance(editor, dict):
+        return False
+    view_type = editor.get("viewType")
+    if not isinstance(view_type, str) or view_type not in ALLOWED_CUSTOM_EDITORS:
+        return False
+    selector = editor.get("selector", [])
+    if not isinstance(selector, list) or any(not isinstance(item, dict) for item in selector):
+        return False
+    return tuple(item.get("filenamePattern") for item in selector) == ALLOWED_CUSTOM_EDITORS[view_type]
 
 
 def check(root: Path, vsix: Path, payload_only: bool = False) -> Result:
@@ -100,28 +119,44 @@ def check(root: Path, vsix: Path, payload_only: bool = False) -> Result:
         for name in sorted(name for name in names if listed.count(name) > 1):
             problems.append(f"repeated entry: {name}")
         if "extension/package.json" in names:
-            package = json.loads(archive.read("extension/package.json"))
-            contributes = package.get("contributes", {})
-            commands = {item["command"] for item in contributes.get("commands", [])}
-            if not commands <= ALLOWED_COMMANDS or "mlview.openGeneratedDiagram" not in commands:
-                problems.append("unexpected or missing extension commands")
-            for key in sorted(set(contributes) - CONTRIBUTIONS):
-                problems.append(f"unexpected contribution: {key}")
-            editors = contributes.get("customEditors", [])
-            if not isinstance(editors, list) or any(
-                    not isinstance(editor, dict)
-                    or editor.get("viewType") not in ALLOWED_CUSTOM_EDITORS
-                    or tuple(item.get("filenamePattern") for item in editor.get("selector", []) if isinstance(item, dict))
-                    != ALLOWED_CUSTOM_EDITORS[editor.get("viewType")]
-                    for editor in editors):
-                problems.append("unexpected custom editors")
+            try:
+                package = json.loads(archive.read("extension/package.json").decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                problems.append("extension/package.json is not valid JSON")
+                package = None
+            if package is not None and not isinstance(package, dict):
+                problems.append("extension/package.json must be a JSON object")
+                package = None
+            if package is not None:
+                contributes = package.get("contributes", {})
+                if not isinstance(contributes, dict):
+                    problems.append("extension/package.json contributes must be an object")
+                else:
+                    raw_commands = contributes.get("commands", [])
+                    if not isinstance(raw_commands, list) or any(
+                            not isinstance(item, dict) or not isinstance(item.get("command"), str)
+                            for item in raw_commands):
+                        problems.append("unexpected or missing extension commands")
+                    else:
+                        commands = {item["command"] for item in raw_commands}
+                        if not commands <= ALLOWED_COMMANDS or "mlview.openGeneratedDiagram" not in commands:
+                            problems.append("unexpected or missing extension commands")
+                    for key in sorted(set(contributes) - CONTRIBUTIONS):
+                        problems.append(f"unexpected contribution: {key}")
+                    editors = contributes.get("customEditors", [])
+                    if not isinstance(editors, list) or any(not _valid_custom_editor(editor) for editor in editors):
+                        problems.append("unexpected custom editors")
         if "extension.vsixmanifest" in names:
-            assets = elements(archive.read("extension.vsixmanifest"), b"Asset")
-            if not any((asset.get("Type"), asset.get("Path")) == CHANGELOG_ASSET for asset in assets):
+            assets = elements(archive.read("extension.vsixmanifest"), "Asset")
+            if assets is None:
+                problems.append("extension.vsixmanifest is not valid XML")
+            elif not any((asset.get("Type"), asset.get("Path")) == CHANGELOG_ASSET for asset in assets):
                 problems.append(f"extension.vsixmanifest offers no changelog asset at {CHANGELOG_ASSET[1]}")
         if "[Content_Types].xml" in names:
-            types = elements(archive.read("[Content_Types].xml"), b"Default")
-            if not any(item.get("Extension", "").lower() == ".md" and item.get("ContentType") for item in types):
+            types = elements(archive.read("[Content_Types].xml"), "Default")
+            if types is None:
+                problems.append("[Content_Types].xml is not valid XML")
+            elif not any(item.get("Extension", "").lower() == ".md" and item.get("ContentType") for item in types):
                 problems.append("[Content_Types].xml names no content type for .md")
         if BUNDLE in names:
             for mark in development_marks(archive.read(BUNDLE)):

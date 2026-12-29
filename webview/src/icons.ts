@@ -101,6 +101,10 @@ export function normalizeKindWord(kind: string): string {
   return String(kind || '').trim().toLowerCase().replace(/[\s_-]+/g, ' ');
 }
 
+function ownLookup(table: Record<string, string>, key: string): string | undefined {
+  return Object.prototype.hasOwnProperty.call(table, key) ? table[key] : undefined;
+}
+
 /**
  * The glyph an authored kind word draws: the whole word, else its last word
  * (`custom metric`, `evaluation data`), else its first (`model loading`), else
@@ -109,12 +113,15 @@ export function normalizeKindWord(kind: string): string {
 export function authoredGlyphKind(kind: string | undefined): string {
   const key = normalizeKindWord(kind || '');
   if (!key || key === 'unknown') return 'step';
-  if (AUTHORED_GLYPHS[key]) return AUTHORED_GLYPHS[key];
+  const exact = ownLookup(AUTHORED_GLYPHS, key);
+  if (exact) return exact;
   const words = key.split(/[^a-z0-9]+/).filter(Boolean);
   const last = words[words.length - 1];
-  if (last && AUTHORED_GLYPHS[last]) return AUTHORED_GLYPHS[last];
+  const lastMatch = last ? ownLookup(AUTHORED_GLYPHS, last) : undefined;
+  if (lastMatch) return lastMatch;
   const first = words[0];
-  if (first && AUTHORED_GLYPHS[first]) return AUTHORED_GLYPHS[first];
+  const firstMatch = first ? ownLookup(AUTHORED_GLYPHS, first) : undefined;
+  if (firstMatch) return firstMatch;
   return 'step';
 }
 
@@ -124,7 +131,7 @@ export function nodeGlyphKind(node: Pick<MLNode, 'kind'>, groupLike: boolean): s
 }
 
 export function kindPath(kind: string): string {
-  return KIND_PATHS[kind] || AUTHORED_PATHS[kind] || KIND_PATHS.unknown;
+  return ownLookup(KIND_PATHS, kind) || ownLookup(AUTHORED_PATHS, kind) || KIND_PATHS.unknown;
 }
 
 export function isKnownKind(kind: string): boolean {
@@ -208,7 +215,7 @@ export function uiIcon(name: string, size = 14): SVGElement {
   });
   const p = document.createElementNS(SVG_NS, 'path');
   setAttrs(p, {
-    d: UI_PATHS[name] || UI_PATHS.close,
+    d: ownLookup(UI_PATHS, name) || UI_PATHS.close,
     fill: 'none',
     stroke: 'currentColor',
     'stroke-width': '1.4',

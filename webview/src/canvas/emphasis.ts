@@ -68,6 +68,8 @@ export class Emphasis {
   /** The target the pending `hoverTimer` will apply. */
   private pendingHover: string | null = null;
   private focusLocked = false;
+  /** True while focus mode stays latched behind a non-node selection (finding or edge). */
+  private focusSuspended = false;
   /** The node whose lineage stream is latched by focus mode. */
   private focusNodeId: string | null = null;
   /** The card that carries the focused lineage: the node, or its collapsed group. */
@@ -82,9 +84,9 @@ export class Emphasis {
     return this.hoverId;
   }
 
-  /** The node focus mode has latched, or null when it is off. */
+  /** The node focus mode has latched, or null when it is off or suspended by a non-node selection. */
   get lockedNodeId(): string | null {
-    return this.focusLocked ? this.focusShown ?? this.focusNodeId : null;
+    return this.focusLocked && !this.focusSuspended ? this.focusShown ?? this.focusNodeId : null;
   }
 
   get isFocusLocked(): boolean {
@@ -125,7 +127,9 @@ export class Emphasis {
    */
   private retraceFocus(): void {
     if (!this.focusLocked || !this.focusNodeId) return;
+    this.focusSuspended = false;
     const ctx = this.ctx;
+    ctx.tooltip.hide();
     const index = ctx.index();
     const shown = index && index.nodeById.has(this.focusNodeId) ? index.visibleRepresentative(this.focusNodeId, ctx.collapsed()) : null;
     if (shown && ctx.nodeEls().has(shown)) {
@@ -135,6 +139,7 @@ export class Emphasis {
       return;
     }
     this.focusLocked = false;
+    this.focusSuspended = false;
     this.focusNodeId = null;
     this.focusShown = null;
     ctx.canvas.classList.remove('is-focusing');
@@ -145,13 +150,14 @@ export class Emphasis {
   applySelection(sel: Sel | null): void {
     const ctx = this.ctx;
     for (const element of ctx.nodeEls().values()) element.classList.remove('is-selected');
-    for (const element of ctx.edgeEls().values()) element.classList.remove('is-selected');
+    for (const element of new Set(ctx.edgeEls().values())) element.classList.remove('is-selected');
     clear(ctx.connectors);
+    ctx.canvas.removeAttribute('aria-activedescendant');
     // Clicking a CARD produces no flow: a pulse on every click makes ordinary
     // navigation twitch. Selecting an EDGE latches one.
     ctx.flow.setLatchedEdge(sel && sel.kind === 'edge' ? sel.id : null);
     if (!sel) {
-      ctx.canvas.removeAttribute('aria-activedescendant');
+      this.focusSuspended = false;
       // Deselecting (a background click) leaves focus mode latched on its node.
       this.retraceFocus();
       ctx.flow.stop();
@@ -160,7 +166,9 @@ export class Emphasis {
       return;
     }
     if (sel.kind === 'node') {
-      const element = ctx.nodeEls().get(sel.id);
+      const index = ctx.index();
+      const shown = index ? index.visibleRepresentative(sel.id, ctx.collapsed()) : sel.id;
+      const element = ctx.nodeEls().get(shown);
       if (element) {
         element.classList.add('is-selected');
         ctx.canvas.setAttribute('aria-activedescendant', element.id);
@@ -172,13 +180,17 @@ export class Emphasis {
       this.highlightIssue(sel.id);
     }
     // Focus follows a newly selected node (through its collapsed group when
-    // needed); an edge or finding selection clears the focus lighting and shows
-    // the whole diagram, while focus mode stays latched.
+    // needed); an edge or finding selection suspends focus lighting and flow
+    // while focus mode stays latched.
+    const wasSuspended = this.focusSuspended;
+    this.focusSuspended = this.focusLocked && sel.kind !== 'node';
     if (this.focusLocked && sel.kind === 'node') {
       this.focusNodeId = sel.id;
       this.retraceFocus();
+    } else if (this.focusLocked) {
+      if (!wasSuspended) this.dropHover();
+      this.trace(null, 'is-focusing', 'lineage');
     }
-    else if (this.focusLocked) this.trace(null, 'is-focusing', 'lineage');
     ctx.flow.stop();
     // After the stop: a sync before it would leave a trunk that the replaced
     // stream opened expanded, with nothing lit or flowing on it.
@@ -200,11 +212,10 @@ export class Emphasis {
         ctx.canvas.setAttribute('aria-activedescendant', element.id);
       }
     }
+    const edgeEls = ctx.edgeEls();
     for (const edgeId of issue.edgeIds) {
-      for (const [id, element] of ctx.edgeEls()) {
-        const ids = (element.getAttribute('data-edge-ids') || id).split(' ');
-        if (ids.indexOf(edgeId) >= 0) element.classList.add('is-selected');
-      }
+      const element = edgeEls.get(edgeId);
+      if (element) element.classList.add('is-selected');
     }
     drawIssueConnectors(ctx.connectors, index, frame, ctx.collapsed(), issue);
   }
@@ -256,7 +267,7 @@ export class Emphasis {
   setHover(id: string | null): void {
     if (this.hoverId === id) return;
     this.hoverId = id;
-    if (this.focusLocked) return;
+    if (this.focusLocked && !this.focusSuspended) return;
     const ctx = this.ctx;
     if (!id) {
       this.trace(null, 'is-tracing', 'direct');
@@ -300,11 +311,12 @@ export class Emphasis {
     const ctx = this.ctx;
     if (this.focusLocked) {
       this.focusLocked = false;
+      this.focusSuspended = false;
       this.focusNodeId = null;
       this.focusShown = null;
       ctx.canvas.classList.remove('is-focusing');
       this.trace(null, 'is-focusing', 'lineage');
-      ctx.flow.clear();
+      ctx.flow.stop();
       ctx.syncBundles(); // with the stream stopped, its trunks fold
       ctx.announce('Focus mode off.');
       // The card still under the pointer gets its hover back, lit and streaming,

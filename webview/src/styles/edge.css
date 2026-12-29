@@ -123,7 +123,7 @@
 }
 
 .mlv-edge-marker--high { --mlv-sev-marker: var(--mlv-sev-high); }
-.mlv-edge-marker--medium { --mlv-sev-marker: var(--mlv-sev-medium); }
+.mlv-edge-marker--medium { --mlv-sev-marker: var(--mlv-sev-medium-marker); }
 .mlv-edge-marker--low { --mlv-sev-marker: var(--mlv-sev-low); }
 
 /* the numbered connectors from a selected finding's first step to the other steps it names */
@@ -177,12 +177,12 @@
 
 .mlv-bundle__trunk {
   stroke-width: 3.5;
-  opacity: 0.72;
+  opacity: 1;
 }
 
 .mlv-bundle__spur {
   stroke-width: 1.5;
-  opacity: 0.45;
+  opacity: 1;
 }
 
 /* A trunk is always solid. Dashes mean inferred and dotted means unresolved, and a trunk stands
@@ -192,6 +192,10 @@
 .mlv-bundle.has-issue .mlv-bundle__trunk,
 .mlv-bundle.has-issue .mlv-bundle__spur {
   stroke: var(--mlv-sev, var(--mlv-edge));
+}
+
+.mlv-bundle.has-issue .mlv-bundle__trunk {
+  opacity: 1;
 }
 
 .mlv-bundle__badge-box {
