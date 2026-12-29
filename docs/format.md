@@ -278,14 +278,15 @@ The helper bounds the size of documents, sources, collections and text
 checks.
 
 Apart from command-line usage errors
-and a successful `excerpt` (which prints the evidence record itself), every
+and a single-record `excerpt` (which prints the evidence record itself), every
 helper run prints a JSON object with `ok` and `errors`. Successful
 `validate`, `publish` and `upsert` results add `warnings` (entries with `code`,
 `path` and `message`) only when there are any. Successful `validate` adds
 `revision`, `files` (the fingerprint map), `basis` and, with
 `--include-document`, `document`; `publish` adds `output` and `revision`;
-`upsert` adds `draft`, `collection` and `records`, plus `id` and `action` when
-`--record` holds a single record. `basis` counts the claims by basis, as
+`upsert` with `--record` adds `draft`, `collection` and `records`, plus `id`
+and `action` when `--record` holds a single record; `upsert --patch` adds
+`draft`, `collections` and `records`; `excerpt --batch` adds `records`. `basis` counts the claims by basis, as
 `{"nodes": {"observed": n, "inferred": n, "unresolved": n}, "edges": {...},
 "findings": {...}}`; it is a summary for the author's own check and never
 affects validity.
@@ -293,7 +294,7 @@ affects validity.
 Error entries have stable `code`, `path`, and `message`
 fields; the structured fields some of them add are listed below.
 
-Relative draft and `--record` paths
+Relative draft, `--record`, `--patch` and `--batch` paths
 resolve against `--workspace`, which must be an existing directory
 (`workspace_path`). The helper refuses to publish over an existing file the
 extension cannot read (over 2 MiB, not UTF-8 JSON, nested deeper than 64 levels,
@@ -307,7 +308,9 @@ workspace's absolute path.
 python3 <skill>/scripts/artifact.py validate <draft> --workspace <ws> [--include-document]
 python3 <skill>/scripts/artifact.py publish <draft> --workspace <ws> [--output <path>.mlview.json]
 python3 <skill>/scripts/artifact.py upsert <draft> --workspace <ws> --collection <phases|nodes|edges|findings|evidence> --record <file>
+python3 <skill>/scripts/artifact.py upsert <draft> --workspace <ws> --patch <file>
 python3 <skill>/scripts/artifact.py excerpt <file> --lines <start>[-<end>] [--cell <n>] [--id <evidence-id>] --workspace <ws>
+python3 <skill>/scripts/artifact.py excerpt --batch <file> --workspace <ws>
 ```
 
 The helper has one set of options for its four commands, and its `--help`
@@ -317,11 +320,13 @@ prints the same text for each of them. Which command reads which option:
 |---|---|---|
 | `validate` | the draft | `--workspace`, `--include-document` |
 | `publish` | the draft | `--workspace`, `--output` |
-| `upsert` | the draft | `--workspace`, `--collection`, `--record` |
-| `excerpt` | a project file | `--workspace`, `--lines`, `--cell`, `--id` |
+| `upsert` | the draft | `--workspace`, `--collection` and `--record`, or `--patch` |
+| `excerpt` | a project file (or omitted with `--batch`) | `--workspace`, `--lines`, `--cell`, `--id`, or `--batch` |
 
 `--workspace` is the current directory when it is not given, and `--output`
-is `workflow.mlview.json`. `upsert` requires `--collection` and `--record`.
+is `workflow.mlview.json`. `upsert` requires `--collection` and `--record`, or
+`--patch` (not both). `excerpt` requires a file path with `--lines`, or
+`--batch` (not both).
 
 **excerpt** is read-only. It reads `<file>`, a workspace-relative path
 written as in `evidence[].file`, with the rules `validate` applies to
@@ -347,14 +352,26 @@ when the quote would exceed 16000 characters, and `text_encoding` at
 `--lines` when the cited notebook text holds an unpaired surrogate. `excerpt`
 never writes a file.
 
-**upsert** takes a `--record` file that holds one record object, or a JSON
-array of records for the same `--collection`. An array lists each ID once
-(a repeat is refused with `record`, because it would replace a record the
-same batch added), is applied in order (a record whose ID is already in the
-draft replaces it) and is validated once as a whole, so a record may cite
-another in the same array; if the result is invalid, nothing is written.
-`records` lists each applied ID with `inserted` or `replaced`, in order. The
-existing draft must still validate first.
+`excerpt --batch <file>` takes a JSON array of excerpt objects (each with
+`file`, either `lines` as `START` / `START-END` or integer `line` and optional
+`endLine`, optional zero-based `cell` for `.ipynb`, and optional `id`), reads
+each underlying source file and notebook at most once, rejects duplicate IDs
+within the batch, and prints `{"ok": true, "errors": [], "records": [...]}` on
+success or `{"ok": false, "errors": [...]}` with every error across the batch
+on failure.
+
+**upsert** takes either `--collection` with a `--record` file (one record
+object, or a JSON array of records for that collection) or `--patch <file>`
+(a JSON object mapping one or more of `phases`, `evidence`, `nodes`, `edges`
+and `findings` to a record or non-empty array of records). Within each
+collection an ID appears at most once (a repeat is refused with `record`),
+collections in a patch are applied in dependency order (`phases`, `evidence`,
+`nodes`, `edges`, `findings`), and the combined draft is validated once as a
+whole so a record may cite another in the same batch or patch; if the result
+is invalid, nothing is written. `records` lists each applied ID with
+`inserted` or `replaced` (and `collection` for `--patch`), and `--patch` also
+adds `collections` grouped by collection. The existing draft must still
+validate first.
 
 ## Diagnostics
 

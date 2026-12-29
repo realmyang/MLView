@@ -39,10 +39,11 @@ import { SearchController } from './ui/searchcontroller.js';
 import { activeComposer, closeComposer, composerOpen, decorateWorkflow, normalizeWorkflow, sanitizeComposer } from './workflow.js';
 import { FreshnessState, sanitizeStaleFiles } from './freshness.js';
 import { HostNotice } from './ui/hostnotice.js';
+import { ListView } from './ui/listview.js';
 import { DoubleClickOpener } from './ui/doubleclick.js';
 import { buildAppUi } from './app/build.js';
-import { setGraph } from './app/documents.js';
-import { renderChrome, renderRail } from './app/surfaces.js';
+import { setGraph, syncCollapsed } from './app/documents.js';
+import { renderChrome, renderListView, renderRail } from './app/surfaces.js';
 import { openLocation } from './app/actions.js';
 import { onCanvasKey } from './app/keys.js';
 import { onHostMessage } from './app/messages.js';
@@ -73,6 +74,7 @@ import type {
   StaleFile,
   ThemeKind,
   UiToHost,
+  ViewMode,
   ViewState,
   Viewport,
   WorkflowDocument,
@@ -138,6 +140,10 @@ export interface SelectOptions {
    * instead of only centring a shape nobody can read.
    */
   reveal?: boolean;
+  /** In List view, scroll the selected claim into view even without `fromList`/`reveal`/`center`. */
+  revealList?: boolean;
+  /** In List view, move DOM focus to the selected claim row as well as updating selection. */
+  focusList?: boolean;
 }
 
 export class App implements MLViewApp {
@@ -160,6 +166,8 @@ export class App implements MLViewApp {
   /** A new revision opens on About; afterwards the reader's tab is kept (and saved). */
   railTab: RailTab = 'about';
   legendOpen = false;
+  /** Which primary surface is shown: the 2D canvas or the vertical list view. */
+  viewMode: ViewMode = 'canvas';
 
   /** The displayed revision's stale files, from the host's `stale` frame. */
   freshness = new FreshnessState();
@@ -226,6 +234,7 @@ export class App implements MLViewApp {
   private releaseRevealFocus: (() => void) | null = null;
 
   view!: CanvasView;
+  listView!: ListView;
   chrome!: Chrome;
   rail!: Rail;
   sheet!: ShortcutSheet;
@@ -341,6 +350,171 @@ export class App implements MLViewApp {
   /** Repaint the header and the status bar (for modules that change what they show). */
   refreshChrome(): void {
     renderChrome(this);
+  }
+
+  /** Switch between the 2D canvas and the vertical list view. */
+  setViewMode(mode: ViewMode, opts: { focus?: boolean; quiet?: boolean; showSelectionOnCanvas?: boolean } = {}): void {
+    const doc = this.root.ownerDocument;
+    const activeBefore = doc ? (doc.activeElement as HTMLElement | null) : null;
+    if (mode === this.viewMode) {
+      if (mode === 'list') {
+        if (opts.focus) {
+          if (this.selection) this.listView.revealClaim(this.selection, { focus: true });
+          else this.listView.focusActive();
+          const activeAfter = doc ? (doc.activeElement as HTMLElement | null) : null;
+          if (!activeAfter || !this.listView.root.contains(activeAfter)) this.listView.focusActive();
+        }
+      } else {
+        if (opts.showSelectionOnCanvas && this.graph && this.selection) {
+          if (this.expandSelectionAncestors(this.selection)) {
+            syncCollapsed(this);
+            renderRail(this);
+          }
+          this.view.applySelection(this.selection);
+          if (this.selection.kind === 'node') this.view.revealNode(this.selection.id, true);
+          else if (this.selection.kind === 'edge') this.view.frameEdge(this.selection.id);
+          else this.view.frameIssue(this.selection.id);
+        }
+        if (opts.focus) {
+          if (this.selection && this.selection.kind !== 'issue') {
+            this.view.focusTarget({ kind: this.selection.kind, id: this.selection.id });
+          } else {
+            try {
+              this.view.canvasEl.focus();
+            } catch (_e) {
+              /* the canvas may already be torn down */
+            }
+          }
+        }
+      }
+      return;
+    }
+
+    this.viewMode = mode;
+    if (mode === 'list') {
+      const hadCanvasFocus =
+        !!activeBefore &&
+        (this.view.canvasEl.contains(activeBefore) ||
+          this.view.overviewElement.contains(activeBefore) ||
+          (!!this.walkBar &&
+            typeof activeBefore.closest === 'function' &&
+            !!activeBefore.closest('.mlv-walkbar__far')));
+      this.view.closeOverview(false);
+      this.view.closePhasePopover();
+      if (this.legendOpen) {
+        this.legendOpen = false;
+        this.legend.setOpen(false, null);
+        this.syncOverlayPhaseIndex();
+      }
+      this.root.setAttribute('data-view', 'list');
+      this.view.canvasEl.hidden = true;
+      this.listView.root.hidden = false;
+      renderListView(this);
+      this.far.sync();
+      const shouldFocusList = !!opts.focus || hadCanvasFocus;
+      if (this.selection) this.listView.revealClaim(this.selection, { focus: shouldFocusList });
+      else if (shouldFocusList) this.listView.focusActive();
+      if (shouldFocusList) {
+        const activeAfter = doc ? (doc.activeElement as HTMLElement | null) : null;
+        if (!activeAfter || !this.listView.root.contains(activeAfter)) this.listView.focusActive();
+      }
+      if (!opts.quiet) this.announce('List view shown.');
+    } else {
+      this.root.removeAttribute('data-view');
+      this.listView.root.hidden = true;
+      this.view.canvasEl.hidden = false;
+      if (this.graph) {
+        if (this.selection && this.expandSelectionAncestors(this.selection)) {
+          syncCollapsed(this);
+          renderRail(this);
+        }
+        this.view.handleResize();
+        this.view.applySelection(this.selection);
+        if (this.selection) {
+          if (opts.showSelectionOnCanvas) {
+            if (this.selection.kind === 'node') this.view.revealNode(this.selection.id, true);
+            else if (this.selection.kind === 'edge') this.view.frameEdge(this.selection.id);
+            else this.view.frameIssue(this.selection.id);
+          } else if (this.selection.kind !== 'issue') {
+            this.view.keepInView({ kind: this.selection.kind, id: this.selection.id });
+          } else if (this.index) {
+            const issue = this.index.issueById.get(this.selection.id);
+            const firstTarget: { kind: 'node' | 'edge'; id: string } | null = issue
+              ? issue.nodeIds[0]
+                ? { kind: 'node', id: issue.nodeIds[0] }
+                : issue.edgeIds[0]
+                  ? { kind: 'edge', id: issue.edgeIds[0] }
+                  : null
+              : null;
+            if (firstTarget) this.view.keepInView(firstTarget);
+          }
+        }
+        this.far.sync();
+      }
+      if (opts.focus) {
+        if (this.selection && this.selection.kind !== 'issue') {
+          this.view.focusTarget({ kind: this.selection.kind, id: this.selection.id });
+        } else {
+          try {
+            this.view.canvasEl.focus();
+          } catch (_e) {
+            /* the canvas may already be torn down */
+          }
+        }
+      }
+      if (!opts.quiet) this.announce('Canvas view shown.');
+    }
+    renderChrome(this);
+    if (!opts.quiet) this.saveSoon();
+  }
+
+  /** Select a claim and reveal it on the canvas (switching out of the list view if needed). */
+  showClaimOnCanvas(sel: Sel): void {
+    if (this.expandSelectionAncestors(sel)) syncCollapsed(this);
+    if (this.viewMode === 'list') {
+      this.setViewMode('canvas', { focus: false });
+    }
+    this.select(sel, { tab: 'inspector', showClaim: true });
+    if (this.graph) {
+      if (sel.kind === 'node') this.view.revealNode(sel.id, true);
+      else if (sel.kind === 'edge') this.view.frameEdge(sel.id);
+      else this.view.frameIssue(sel.id);
+      this.far.sync();
+    }
+    if (sel.kind !== 'issue') {
+      this.view.focusTarget({ kind: sel.kind, id: sel.id });
+    } else {
+      try {
+        this.view.canvasEl.focus();
+      } catch (_e) {
+        /* the canvas may already be torn down */
+      }
+    }
+  }
+
+  /** Fit the whole diagram on the canvas (switching out of the list view first if needed). */
+  onFitWhole(): void {
+    if (this.viewMode === 'list') this.setViewMode('canvas', { focus: true });
+    this.dismissOverviewForDiagramAction();
+    this.view.fitWhole();
+  }
+
+  /** Expand any collapsed ancestor groups containing `sel`. Returns true when any group expanded. */
+  expandSelectionAncestors(sel: Sel): boolean {
+    const index = this.index;
+    if (!index) return false;
+    if (sel.kind === 'node') {
+      return this.view.expandAncestors(sel.id);
+    }
+    if (sel.kind === 'edge') {
+      return this.expandEdgeAncestors(sel.id);
+    }
+    const issue = index.issueById.get(sel.id);
+    if (!issue) return false;
+    let changed = false;
+    for (const id of issue.nodeIds) if (this.view.expandAncestors(id)) changed = true;
+    for (const id of issue.edgeIds) if (this.expandEdgeAncestors(id)) changed = true;
+    return changed;
   }
 
   /**
@@ -500,7 +674,7 @@ export class App implements MLViewApp {
     this.legendOtherKinds();
     // The header is built after the fit ran; refit a viewport nobody moved to the
     // canvas that is actually left.
-    this.view.afterChromeChange();
+    if (this.viewMode === 'canvas') this.view.afterChromeChange();
     // Another revision ends the walk and starts it fresh; a remount brings it back.
     this.walk.onDocument(revisionChanged, staleChanged ? previousStale : undefined);
     this.syncNoticeReview();
@@ -552,6 +726,7 @@ export class App implements MLViewApp {
     if (this.index) this.view.refresh(this.selection);
     renderChrome(this);
     renderRail(this);
+    renderListView(this);
     // The walk's Changed files filter and the notice's "Review affected claims" follow.
     this.walk.onStale(previous);
     this.syncNoticeReview();
@@ -574,7 +749,7 @@ export class App implements MLViewApp {
     this.syncNoticeReview();
     const body = this.root.querySelector('.mlv-body');
     if (body && this.notice.root.nextSibling !== body) this.root.insertBefore(this.notice.root, body);
-    if (this.graph && before !== this.notice.root.hidden) this.view.afterChromeChange();
+    if (this.graph && this.viewMode === 'canvas' && before !== this.notice.root.hidden) this.view.afterChromeChange();
   }
 
   /* ── the review walk ───────────────────────────────────────────────── */
@@ -591,6 +766,7 @@ export class App implements MLViewApp {
     const walk = this.walk;
     if (!walk.active) {
       this.walkBar.update(null);
+      renderListView(this);
       return;
     }
     const counts = walk.counts();
@@ -604,6 +780,7 @@ export class App implements MLViewApp {
       narrow: this.chrome.headerLayout === 'narrow',
       stacked: this.walkStacked(),
     });
+    renderListView(this);
   }
 
   /** The panel is too narrow for the walk bar's two rows (`WALK_STACKED_W`); an unmeasurable panel is not. */
@@ -623,7 +800,7 @@ export class App implements MLViewApp {
     this.syncNoticeReview();
     if (!shown) renderRail(this);
     if (!shown) this.far.sync();
-    if (this.graph) this.view.afterSheetToggle();
+    if (this.graph && this.viewMode === 'canvas') this.view.afterSheetToggle();
   }
 
   /** Starting the walk shows a docked rail the reader hid (the walk reads claims in its Selection tab). */
@@ -664,20 +841,23 @@ export class App implements MLViewApp {
     // No hover card for what the step pans under a resting pointer.
     this.view.holdHover();
     this.far.beforeStep();
-    const expandEnds = (edgeId: string) => {
-      const edge = index.edgeById.get(edgeId);
-      if (!edge) return;
-      this.view.expandAncestors(edge.source);
-      this.view.expandAncestors(edge.target);
-    };
-    if (claim.kind === 'issue') {
-      const issue = index.issueById.get(claim.id);
-      if (!issue) return;
-      for (const id of issue.nodeIds) this.view.expandAncestors(id);
-      for (const id of issue.edgeIds) expandEnds(id);
-    } else if (claim.kind === 'node') this.view.expandAncestors(claim.id);
-    else expandEnds(claim.id);
+    const doc = this.root.ownerDocument;
+    const activeBefore = doc ? (doc.activeElement as HTMLElement | null) : null;
+    const modalOrMenuOpen = this.modalOpen(activeBefore) || !!(this.chrome && this.chrome.more.open);
+    const inListOrFallback =
+      !activeBefore ||
+      activeBefore === doc?.body ||
+      activeBefore === doc?.documentElement ||
+      activeBefore === this.root ||
+      (!!this.listView && this.listView.root.contains(activeBefore));
+    const shouldFocusList = !modalOrMenuOpen && inListOrFallback;
+    if (this.expandSelectionAncestors(claim)) syncCollapsed(this);
     this.select(claim, { tab: 'inspector', showClaim: true });
+    if (this.viewMode === 'list') {
+      this.far.sync();
+      this.listView.revealClaim(claim, { focus: shouldFocusList });
+      return;
+    }
     if (claim.kind === 'issue') this.view.frameIssue(claim.id);
     else this.view.walkTarget({ kind: claim.kind, id: claim.id });
     this.far.sync();
@@ -723,19 +903,17 @@ export class App implements MLViewApp {
     }
     closeComposer(this, false);
     if (this.view.closeOverview(false)) renderChrome(this);
-    const expandEnds = (edgeId: string) => {
-      const edge = index.edgeById.get(edgeId);
-      if (!edge) return;
-      this.view.expandAncestors(edge.source);
-      this.view.expandAncestors(edge.target);
-    };
-    if (sel.kind === 'issue') {
-      const issue = index.issueById.get(sel.id)!;
-      for (const id of issue.nodeIds) this.view.expandAncestors(id);
-      for (const id of issue.edgeIds) expandEnds(id);
-    } else if (sel.kind === 'node') this.view.expandAncestors(sel.id);
-    else expandEnds(sel.id);
+    this.expandSelectionAncestors(sel);
     this.openRailForWalk();
+    if (this.viewMode === 'list') {
+      this.select(sel, { tab: 'inspector', showClaim: true });
+      this.listView.revealClaim(sel, { focus: true });
+      this.holdRevealFocus(() => {
+        if (this.viewMode === 'list') this.listView.revealClaim(sel, { focus: true });
+        else this.view.focusTarget(sel.kind === 'issue' ? null : { kind: sel.kind, id: sel.id });
+      });
+      return true;
+    }
     const center = opts.center !== false;
     if (sel.kind === 'node') this.select(sel, { tab: 'inspector', showClaim: true, center, reveal: center, pulse: center });
     else this.select(sel, { tab: 'inspector', showClaim: true });
@@ -744,7 +922,10 @@ export class App implements MLViewApp {
     else if (sel.kind === 'node' && !center) this.view.revealTarget({ kind: 'node', id: sel.id });
     const target = sel.kind === 'issue' ? null : { kind: sel.kind, id: sel.id };
     this.view.focusTarget(target);
-    this.holdRevealFocus(target);
+    this.holdRevealFocus(() => {
+      if (this.viewMode === 'list') this.listView.revealClaim(sel, { focus: true });
+      else this.view.focusTarget(target);
+    });
     return true;
   }
 
@@ -755,14 +936,14 @@ export class App implements MLViewApp {
    * reveal, a window focus that finds nothing focused puts the keyboard back on the revealed
    * claim. A focus the reader moved anywhere else is left alone.
    */
-  private holdRevealFocus(target: { kind: 'node' | 'edge'; id: string } | null): void {
+  private holdRevealFocus(refocus: () => void): void {
     if (this.releaseRevealFocus) this.releaseRevealFocus();
     const doc = this.root.ownerDocument;
     const win = doc ? doc.defaultView : null;
     if (!doc || !win) return;
     const onFocus = () => {
       const active = doc.activeElement;
-      if (!active || active === doc.body || active === doc.documentElement) this.view.focusTarget(target);
+      if (!active || active === doc.body || active === doc.documentElement) refocus();
     };
     win.addEventListener('focus', onFocus);
     const timer = win.setTimeout(() => release(), REVEAL_FOCUS_HOLD_MS);
@@ -793,6 +974,7 @@ export class App implements MLViewApp {
    * focus is moved into the overview (opening) or onto the canvas (closing).
    */
   toggleOverview(fromMenu = false): void {
+    if (this.viewMode === 'list') this.setViewMode('canvas', { focus: true });
     if (this.view.overviewOpen) {
       this.view.closeOverview(true);
       if (fromMenu) {
@@ -807,6 +989,7 @@ export class App implements MLViewApp {
   }
 
   setLegend(next: boolean): void {
+    if (next && this.viewMode === 'list') this.setViewMode('canvas');
     this.legendOpen = next;
     this.legend.setOpen(next, this.view ? this.view.canvasEl : null);
     this.syncOverlayPhaseIndex();
@@ -877,10 +1060,14 @@ export class App implements MLViewApp {
     this.setRailOpen(false);
     this.announce('Bottom panel collapsed.');
     if (restoreFocus) {
-      try {
-        this.view.canvasEl.focus();
-      } catch (_e) {
-        /* the canvas may already be torn down */
+      if (this.viewMode === 'list') {
+        this.listView.focusActive();
+      } else {
+        try {
+          this.view.canvasEl.focus();
+        } catch (_e) {
+          /* the canvas may already be torn down */
+        }
       }
     }
     return true;
@@ -905,7 +1092,7 @@ export class App implements MLViewApp {
     if (Math.abs(next - this.sheetFraction) < 0.001) return;
     this.sheetFraction = next;
     this.rail.setSheetFraction(next);
-    if (this.railMode === 'sheet' && this.railOpen && this.graph) this.view.afterSheetToggle();
+    if (this.railMode === 'sheet' && this.railOpen && this.graph && this.viewMode === 'canvas') this.view.afterSheetToggle();
   }
 
   /**
@@ -935,7 +1122,7 @@ export class App implements MLViewApp {
     }
     // The canvas changed size; a viewport nobody moved refits now rather than waiting for the
     // host's ResizeObserver (none in jsdom), and a selected target in view stays in view.
-    if (this.graph) this.view.handleResize();
+    if (this.graph && this.viewMode === 'canvas') this.view.handleResize();
   }
 
   /**
@@ -962,6 +1149,7 @@ export class App implements MLViewApp {
    * followed evidence link opens) must not take it away.
    */
   private showRailForFinding(): boolean {
+    if (this.viewMode === 'list' && this.railMode === 'sheet') return false;
     this.railChosen = true;
     if (this.railOpen) return false;
     this.setRailOpen(true);
@@ -989,12 +1177,12 @@ export class App implements MLViewApp {
     if (this.chrome) renderChrome(this);
     // Only the visible tab is built: one that opens now is built for the first time.
     if (open && this.rail) renderRail(this);
-    if (!quiet && this.railMode === 'sheet' && this.graph) this.view.afterSheetToggle();
+    if (!quiet && this.railMode === 'sheet' && this.graph && this.viewMode === 'canvas') this.view.afterSheetToggle();
   }
 
   /**
    * The `?` shortcut sheet, a modal dialog (it keeps Tab inside itself). Closing gives
-   * the focus back to whatever had it when the sheet opened, or to the canvas.
+   * the focus back to whatever had it when the sheet opened, or to the active diagram surface.
    */
   toggleShortcuts(next?: boolean): void {
     const show = typeof next === 'boolean' ? next : !this.sheet.open;
@@ -1005,7 +1193,16 @@ export class App implements MLViewApp {
       this.syncOverlayPhaseIndex();
       return;
     }
-    this.sheet.hide(this.view.canvasEl);
+    if (this.viewMode === 'list') {
+      this.sheet.hide(null);
+      const doc = this.root.ownerDocument;
+      const active = doc ? (doc.activeElement as HTMLElement | null) : null;
+      if (!active || active === doc!.body || active === doc!.documentElement || this.sheet.root.contains(active)) {
+        this.listView.focusActive();
+      }
+    } else {
+      this.sheet.hide(this.view.canvasEl);
+    }
     this.syncOverlayPhaseIndex();
   }
 
@@ -1038,6 +1235,7 @@ export class App implements MLViewApp {
     if (next) this.view.canvasEl.setAttribute('data-exceptions', 'on');
     else this.view.canvasEl.removeAttribute('data-exceptions');
     renderChrome(this);
+    renderListView(this);
     this.announce(next ? 'Observed claims faded; inferred and unresolved claims stand out.' : 'Observed claims shown normally.');
   }
 
@@ -1065,7 +1263,12 @@ export class App implements MLViewApp {
     if (opts && opts.showClaim) openedRail = this.showRailForClaim() || openedRail;
     this.view.applySelection(sel);
     renderRail(this);
-    if (opts && opts.reveal && sel.kind === 'edge') this.view.revealEdge(sel.id);
+    renderListView(this);
+    if (this.viewMode === 'list') {
+      if (opts && (opts.fromList || opts.reveal || opts.center || opts.revealList)) {
+        this.listView.revealClaim(sel, { focus: !!(opts && opts.focusList) });
+      }
+    } else if (opts && opts.reveal && sel.kind === 'edge') this.view.revealEdge(sel.id);
     else if (opts && opts.center && opts.reveal) this.view.revealNode(sel.id, !!opts.pulse);
     else if (opts && opts.center) this.view.centerOnNode(sel.id, !!opts.pulse);
     else if (openedRail && sel.kind !== 'issue') this.view.keepInView({ kind: sel.kind, id: sel.id });
@@ -1091,6 +1294,7 @@ export class App implements MLViewApp {
    * bottom sheet opens on every such selection; Escape collapses it again.
    */
   private showRailForClaim(): boolean {
+    if (this.viewMode === 'list' && this.railMode === 'sheet') return false;
     // A claim shown in the open rail means the reader is using it, so the width rule keeps it
     // open when the panel narrows into the bottom sheet (Enter opening the source beside it is
     // what narrows the panel).
@@ -1118,6 +1322,7 @@ export class App implements MLViewApp {
     this.selection = null;
     this.view.applySelection(null);
     renderRail(this);
+    renderListView(this);
     this.far.sync();
     this.saveSoon();
   }
@@ -1178,6 +1383,7 @@ export class App implements MLViewApp {
       this.view.applySelection(this.selection);
     }
     renderRail(this);
+    renderListView(this);
     this.saveSoon();
   }
 
@@ -1199,11 +1405,40 @@ export class App implements MLViewApp {
     this.select({ kind: 'node', id: roots[0] }, { center: true, pulse: true, fromList: 'outline' });
   }
 
+  /** True when the current selection maps to at least one step or connection on the canvas. */
+  canZoomSelection(): boolean {
+    const sel = this.selection;
+    const index = this.index;
+    if (!sel || !index) return false;
+    if (sel.kind === 'node') return index.nodeById.has(sel.id);
+    if (sel.kind === 'edge') return index.edgeById.has(sel.id);
+    const issue = index.issueById.get(sel.id);
+    if (!issue) return false;
+    return issue.nodeIds.some((id) => index.nodeById.has(id)) || issue.edgeIds.some((id) => index.edgeById.has(id));
+  }
+
   zoomToSelection(): void {
-    const id = this.selectedNodeId();
-    if (!id) return;
+    const sel = this.selection;
+    if (!sel || !this.canZoomSelection()) return;
+    if (this.viewMode === 'list') this.setViewMode('canvas', { focus: true });
+    if (this.expandSelectionAncestors(sel)) {
+      syncCollapsed(this);
+      renderRail(this);
+      this.saveSoon();
+    }
     this.dismissOverviewForDiagramAction();
-    this.view.zoomToNode(id);
+    if (sel.kind === 'node') {
+      this.view.zoomToNode(sel.id);
+    } else if (sel.kind === 'edge') {
+      this.view.frameEdge(sel.id);
+    } else {
+      const issue = this.index ? this.index.issueById.get(sel.id) : undefined;
+      if (issue && issue.nodeIds.length === 1 && issue.edgeIds.length === 0) {
+        this.view.zoomToNode(issue.nodeIds[0]);
+      } else {
+        this.view.frameIssue(sel.id);
+      }
+    }
   }
 
   announce(text: string): void {
@@ -1249,12 +1484,13 @@ export class App implements MLViewApp {
     if (this.chrome && this.chrome.more.open) this.chrome.more.setOpen(false);
   }
 
-  /** Expand any collapsed ancestor groups containing an edge's endpoints. */
-  expandEdgeAncestors(edgeId: string): void {
+  /** Expand any collapsed ancestor groups containing an edge's endpoints. Returns true when any group expanded. */
+  expandEdgeAncestors(edgeId: string): boolean {
     const edge = this.index ? this.index.edgeById.get(edgeId) : undefined;
-    if (!edge) return;
-    this.view.expandAncestors(edge.source);
-    this.view.expandAncestors(edge.target);
+    if (!edge) return false;
+    const srcChanged = this.view.expandAncestors(edge.source);
+    const dstChanged = this.view.expandAncestors(edge.target);
+    return srcChanged || dstChanged;
   }
 
   /** Select a finding and frame what it cites. `fromList`: chosen in the Findings list, or walked with `n` / `p`. */
@@ -1262,9 +1498,13 @@ export class App implements MLViewApp {
     if (!this.index) return;
     const issue = this.index.issueById.get(id);
     if (!issue) return;
+    const doc = this.root.ownerDocument;
+    const active = doc ? (doc.activeElement as HTMLElement | null) : null;
+    const inListView = this.viewMode === 'list' && !!active && !!this.listView && this.listView.root.contains(active);
     for (const nodeId of issue.nodeIds) this.view.expandAncestors(nodeId);
     for (const edgeId of issue.edgeIds) this.expandEdgeAncestors(edgeId);
-    this.select({ kind: 'issue', id }, { fromList: opts && opts.fromList });
+    this.select({ kind: 'issue', id }, { fromList: opts && opts.fromList, revealList: true, focusList: inListView });
+    if (this.viewMode === 'list') return;
     // The canvas frames EVERY step the finding cites (and the ends of the connections it
     // cites), below the detail threshold at a zoom up to READABLE_ZOOM.
     this.view.frameIssue(id);
@@ -1284,7 +1524,12 @@ export class App implements MLViewApp {
   }
 
   setFilters(f: Partial<Filters>): void {
-    this.applyFilters(() => this.filters.patch(f));
+    this.applyFilters(() => {
+      this.filters.patch(f);
+      if ('query' in f && f.query !== undefined && this.chrome) {
+        this.chrome.setQueryText(this.filters.value.query);
+      }
+    });
   }
 
   setTheme(kind: ThemeKind): void {
@@ -1315,6 +1560,7 @@ export class App implements MLViewApp {
     this.chrome.destroy();
     this.rail.destroy();
     this.walkBar.destroy();
+    this.listView.destroy();
     this.view.destroy();
     this.releasePage();
     clear(this.root);

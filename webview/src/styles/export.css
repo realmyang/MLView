@@ -22,6 +22,7 @@
   .mlv-header,
   .mlv-workflow,
   .mlv-hostnotice,
+  .mlv-listview__bar,
   .mlv-walkbar,
   .mlv-status,
   .mlv-rail,
@@ -46,11 +47,21 @@
   .mlv-root,
   .mlv-body,
   .mlv-main,
-  .mlv-canvas {
+  .mlv-canvas,
+  .mlv-root[data-view="list"] .mlv-listview,
+  .mlv-root[data-view="list"] .mlv-listview__body {
     display: block !important;
     height: auto !important;
     max-height: none !important;
     min-height: 0 !important;
+    overflow: visible !important;
+  }
+
+  .mlv-root[data-view="list"] .mlv-canvas {
+    display: none !important;
+  }
+
+  .mlv-root[data-view="list"] .mlv-listview__phase {
     overflow: visible !important;
   }
 
@@ -165,7 +176,8 @@
 
   .mlv-node,
   .mlv-group,
-  .mlv-lane {
+  .mlv-lane,
+  .mlv-listview__item {
     break-inside: avoid;
   }
 }

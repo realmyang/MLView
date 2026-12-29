@@ -26,6 +26,8 @@ export interface KeyCommands {
    * its own chevron (or Space).
    */
   overview(): void;
+  /** `v`: switch between the canvas and the list view. */
+  toggleViewMode(): void;
   /** `l`: show or hide the legend. */
   toggleLegend(): void;
   /** `a`: turn the connection-flow animation on or off. */
@@ -105,6 +107,7 @@ export const KEYMAP: KeyBinding[] = [
   // whole diagram". Shift+0 is the phase overview.
   { keys: ['0'], action: 'fit', description: 'Readable view: the whole diagram if it fits at reading size, otherwise phase 1' },
   { keys: ['Shift+0'], action: 'overview', description: 'Phase overview: every phase as a block of its step titles; arrows move between phases, Enter goes to one, Escape comes back' },
+  { keys: ['v'], action: 'toggleViewMode', description: 'Switch between the canvas and the list view' },
   { keys: ['+', '='], action: 'zoomIn', description: 'Zoom in' },
   { keys: ['-', '_'], action: 'zoomOut', description: 'Zoom out' },
   { keys: ['z'], action: 'zoomToSelection', description: 'Zoom to the selection' },
@@ -224,6 +227,10 @@ export function handleCanvasKey(ev: KeyboardEvent, cmd: KeyCommands): boolean {
   }
   if (key === '0') {
     cmd.fit();
+    return consume();
+  }
+  if (key === 'v' || key === 'V') {
+    cmd.toggleViewMode();
     return consume();
   }
   if (key === '1' || key === '2' || key === '3') {

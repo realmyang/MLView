@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -19,6 +20,7 @@ MAX_SOURCE = 8 * 1024 * 1024
 ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 HOSTS = {"copilot", "codex", "claude-code", "unknown"}
 BASES = {"observed", "inferred", "unresolved"}
+COLLECTION_ORDER = ("phases", "evidence", "nodes", "edges", "findings")
 EDITABLE_COLLECTIONS = {"phases", "nodes", "edges", "findings", "evidence"}
 RFC3339_RE = re.compile(r"(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:Z|[+-](\d{2}):(\d{2}))", re.ASCII)
 DIGEST_RE = re.compile(r"[0-9a-f]{64}")
@@ -254,12 +256,38 @@ def _relative(value: Any, root: Path, problems: Problems, path: str) -> tuple[st
     return pure.as_posix(), resolved
 
 
+def _open_regular_read(path: Path, *, nofollow: bool = False):
+    """Open path for binary reading only if the opened descriptor is a regular file (never blocking on FIFOs)."""
+    if os.name != "nt":
+        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+        if nofollow:
+            flags |= getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise _NotRegularFile("not a regular file")
+        except BaseException:
+            os.close(fd)
+            raise
+        return os.fdopen(fd, "rb")
+    if nofollow and _is_link(path):
+        raise _NotRegularFile("symbolic link")
+    stream = path.open("rb")
+    try:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise _NotRegularFile("not a regular file")
+    except BaseException:
+        stream.close()
+        raise
+    return stream
+
+
 def _read_source(path: Path) -> tuple[str | None, str | None, str | None]:
     """Read a cited source once: SHA-256 hex digest and decoded text without a leading BOM, or an error code."""
     try:
-        if path.stat().st_size > MAX_SOURCE:
-            return None, None, "source_too_large"
-        with path.open("rb") as stream:
+        with _open_regular_read(path) as stream:
+            if os.fstat(stream.fileno()).st_size > MAX_SOURCE:
+                return None, None, "source_too_large"
             raw = stream.read(MAX_SOURCE + 1)
     except OSError:
         return None, None, "source_read"
@@ -593,15 +621,15 @@ def _validate_inspected(doc: dict[str, Any], root: Path, hashes: dict[str, str],
         if cached is None:
             # Inspected-only context may be binary or non-UTF-8: fingerprint raw bytes once per underlying file.
             try:
-                if path.stat().st_size > MAX_SOURCE:
-                    cached = (None, "source_too_large")
-                else:
-                    with path.open("rb") as stream:
-                        raw = stream.read(MAX_SOURCE + 1)
-                    if len(raw) > MAX_SOURCE:
+                with _open_regular_read(path) as stream:
+                    if os.fstat(stream.fileno()).st_size > MAX_SOURCE:
                         cached = (None, "source_too_large")
                     else:
-                        cached = (hashlib.sha256(raw).hexdigest(), None)
+                        raw = stream.read(MAX_SOURCE + 1)
+                        if len(raw) > MAX_SOURCE:
+                            cached = (None, "source_too_large")
+                        else:
+                            cached = (hashlib.sha256(raw).hexdigest(), None)
             except OSError:
                 cached = (None, "source_read")
             raw_hashes[file_key] = cached
@@ -993,6 +1021,10 @@ class _TooLarge(ValueError):
     pass
 
 
+class _NotRegularFile(OSError):
+    pass
+
+
 class _DuplicateMember(ValueError):
     def __init__(self, key: str) -> None:
         super().__init__(f"duplicate JSON member: {key[:200]}")
@@ -1009,8 +1041,8 @@ def _reject_constant(name: str) -> Any:
     raise _NotJsonConstant(name)
 
 
-def _read_bounded(path: Path) -> bytes:
-    with path.open("rb") as stream:
+def _read_bounded(path: Path, *, nofollow: bool = False) -> bytes:
+    with _open_regular_read(path, nofollow=nofollow) as stream:
         raw = stream.read(MAX_DOCUMENT + 1)
     if len(raw) > MAX_DOCUMENT:
         raise _TooLarge(f"document exceeds {MAX_DOCUMENT} bytes")
@@ -1092,18 +1124,20 @@ _INVALID = object()
 RELATIVE_HINT = " (relative paths are resolved against --workspace)"
 
 
-def _read_input(path: Path, problems: Problems, label: str, relative: bool = False) -> bytes | None:
+def _read_input(path: Path, problems: Problems, label: str, relative: bool = False, *, nofollow: bool = False) -> bytes | None:
     """Read a draft or record file, reporting a distinct error code per failure."""
     try:
-        return _read_bounded(path)
+        return _read_bounded(path, nofollow=nofollow)
     except _TooLarge:
         problems.add("draft_too_large", label, f"{label} file exceeds {MAX_DOCUMENT} bytes")
     except (FileNotFoundError, NotADirectoryError):
         problems.add("draft_not_found", label, f"{label} file does not exist" + (RELATIVE_HINT if relative else ""))
-    except IsADirectoryError:
+    except (IsADirectoryError, _NotRegularFile):
         problems.add("draft_path", label, f"{label} must identify a regular file")
-    except OSError:
-        if os.name == "nt" and path.is_dir():
+    except OSError as exc:
+        if nofollow and exc.errno in (errno.ELOOP, getattr(errno, "EMLINK", errno.ELOOP)):
+            problems.add("draft_path", label, f"{label} must identify a regular non-symlink file inside the workspace")
+        elif os.name == "nt" and path.is_dir():
             problems.add("draft_path", label, f"{label} must identify a regular file")
         else:
             problems.add("draft_io", label, f"could not read the {label} file")
@@ -1176,14 +1210,26 @@ def _has_link_inside_root(path: Path, root: Path) -> bool:
         except OSError:
             return True
         if resolved_cur == resolved_root:
-            # Allow an external alias for the workspace root itself, but reject a link inside root pointing to root.
-            if not _is_link(cur):
+            # Allow an external alias for the workspace root (or an ancestor of it), but never
+            # stop early when any strict ancestor already entered the workspace (for example via
+            # a link to root.parent, a boomerang symlink, or '..' after an intra-workspace link).
+            entered_root = False
+            for ancestor in cur.parents:
+                try:
+                    ancestor.resolve(strict=True).relative_to(resolved_root)
+                    entered_root = True
+                    break
+                except (OSError, ValueError):
+                    continue
+            if not entered_root:
                 return False
-            try:
-                cur.parent.resolve(strict=True).relative_to(resolved_root)
+            if _is_link(cur):
                 return True
-            except (OSError, ValueError):
-                return False
+            parent = cur.parent
+            if parent == cur:
+                return True
+            cur = parent
+            continue
         if _is_link(cur):
             return True
         parent = cur.parent
@@ -1298,16 +1344,16 @@ def _safe_unlink(path: Path, expected_id: tuple[int, int] | None, root: Path, *,
         pass
 
 
-def _upsert_draft(draft: Path, collection: str, record: Any, root: Path, *, lexical_draft: Path | None = None) -> int:
+def _load_checkpoint(draft: Path, root: Path, lexical_draft: Path | None, *, relative: bool = False) -> tuple[bytes, dict[str, Any]] | None:
     if not _safe_draft_target(draft, root, lexical_draft):
-        print(json.dumps({"ok": False, "errors": [{"code": "draft_path", "path": "draft", "message": "must identify a regular non-symlink file inside the workspace"}]})); return 1
+        print(json.dumps({"ok": False, "errors": [{"code": "draft_path", "path": "draft", "message": "must identify a regular non-symlink file inside the workspace"}]})); return None
     p = Problems()
-    snapshot = _read_input(draft, p, "draft")
+    snapshot = _read_input(draft, p, "draft", relative=relative, nofollow=True)
     doc = _parse_input(snapshot, p, "draft", "$") if snapshot is not None else _INVALID
     if p.items:
-        print(json.dumps({"ok": False, "errors": p.items}, sort_keys=True)); return 1
+        print(json.dumps({"ok": False, "errors": p.items}, sort_keys=True)); return None
     if not isinstance(doc, dict):
-        print(json.dumps({"ok": False, "errors": [{"code": "checkpoint_invalid", "path": "$", "message": "existing draft must be a WorkflowDocument object"}]})); return 1
+        print(json.dumps({"ok": False, "errors": [{"code": "checkpoint_invalid", "path": "$", "message": "existing draft must be a WorkflowDocument object"}]})); return None
     # Publication metadata describes the old semantic bytes. It is intentionally
     # discarded by an edit, so a stale fingerprint must not make the editable
     # checkpoint unusable. Source quotes and every structural/reference rule
@@ -1316,7 +1362,71 @@ def _upsert_draft(draft: Path, collection: str, record: Any, root: Path, *, lexi
     checkpoint.pop("verification", None)
     before_errors, _ = validate(checkpoint, root, owned_files=(draft,))
     if before_errors:
-        print(json.dumps({"ok": False, "errors": [{"code": "checkpoint_invalid", "path": "$", "message": "existing draft must validate before an incremental edit"}] + before_errors}, sort_keys=True)); return 1
+        print(json.dumps({"ok": False, "errors": [{"code": "checkpoint_invalid", "path": "$", "message": "existing draft must validate before an incremental edit"}] + before_errors}, sort_keys=True)); return None
+    assert snapshot is not None
+    return snapshot, doc
+
+
+def _apply_collection_upsert(doc: dict[str, Any], collection: str, batch: list[dict[str, Any]]) -> tuple[list[Any], list[dict[str, str]]] | None:
+    existing_collection = doc.get(collection)
+    if not isinstance(existing_collection, list):
+        print(json.dumps({"ok": False, "errors": [{"code": "checkpoint_invalid", "path": collection, "message": "existing draft collection must be an array"}]})); return None
+    records = list(existing_collection)
+    index_by_id: dict[str, int] = {}
+    for index, existing in enumerate(records):
+        if isinstance(existing, dict):
+            existing_id = existing.get("id")
+            if isinstance(existing_id, str):
+                if existing_id in index_by_id:
+                    print(json.dumps({"ok": False, "errors": [{"code": "checkpoint_invalid", "path": collection, "message": "existing draft contains duplicate record IDs"}]})); return None
+                index_by_id[existing_id] = index
+    applied: list[dict[str, str]] = []
+    for item in batch:
+        item_id = item["id"]
+        match = index_by_id.get(item_id)
+        if match is not None:
+            records[match] = item
+            applied.append({"id": item_id, "action": "replaced"})
+        else:
+            index_by_id[item_id] = len(records)
+            records.append(item)
+            applied.append({"id": item_id, "action": "inserted"})
+    return records, applied
+
+
+def _commit_edited_draft(draft: Path, snapshot: bytes, edited: dict[str, Any], root: Path, lexical_draft: Path | None) -> list[dict[str, str]] | None:
+    edited.pop("verification", None)
+    warnings: list[dict[str, str]] = []
+    after_errors, _ = validate(edited, root, warnings=warnings, owned_files=(draft,))
+    if after_errors:
+        print(json.dumps({"ok": False, "errors": after_errors}, sort_keys=True)); return None
+    serialized = (json.dumps(edited, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    if len(serialized) > MAX_DOCUMENT:
+        print(json.dumps({"ok": False, "errors": [{"code": "document_too_large", "path": "$", "message": f"edited draft exceeds {MAX_DOCUMENT} bytes"}]})); return None
+    fd, temp_name = tempfile.mkstemp(prefix=".mlview-draft-", suffix=".tmp", dir=draft.parent)
+    temp_path = Path(temp_name)
+    temp_id = _fd_identity(fd)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(serialized); stream.flush(); os.fsync(stream.fileno())
+        try: unchanged = _read_bounded(draft, nofollow=True) == snapshot
+        except (OSError, ValueError): unchanged = False
+        if not unchanged:
+            print(json.dumps({"ok": False, "errors": [{"code": "draft_conflict", "path": "draft", "message": "draft changed during the edit"}]})); return None
+        if not _safe_draft_target(draft, root, lexical_draft):
+            print(json.dumps({"ok": False, "errors": [{"code": "draft_path", "path": "draft", "message": "must identify a regular non-symlink file inside the workspace"}]})); return None
+        _match_mode(temp_name, draft)
+        os.replace(temp_name, draft)
+    finally:
+        _safe_unlink(temp_path, temp_id, root, lexical_parent=lexical_draft.parent if lexical_draft is not None else draft.parent)
+    return warnings
+
+
+def _upsert_draft(draft: Path, collection: str, record: Any, root: Path, *, lexical_draft: Path | None = None, relative: bool = False) -> int:
+    loaded = _load_checkpoint(draft, root, lexical_draft, relative=relative)
+    if loaded is None:
+        return 1
+    snapshot, doc = loaded
     # --record holds one record, or an array of records for the same collection that are applied in
     # order and validated once as a whole: all of them are written, or none.
     batch = record if isinstance(record, list) else [record]
@@ -1336,54 +1446,85 @@ def _upsert_draft(draft: Path, collection: str, record: Any, root: Path, *, lexi
     if invalid:
         print(json.dumps({"ok": False, "errors": invalid}, sort_keys=True)); return 1
     edited = dict(doc)
-    records = list(doc[collection])
-    index_by_id: dict[str, int] = {}
-    for index, existing in enumerate(records):
-        if isinstance(existing, dict):
-            existing_id = existing.get("id")
-            if isinstance(existing_id, str):
-                if existing_id in index_by_id:
-                    print(json.dumps({"ok": False, "errors": [{"code": "checkpoint_invalid", "path": collection, "message": "existing draft contains duplicate record IDs"}]})); return 1
-                index_by_id[existing_id] = index
-    applied: list[dict[str, str]] = []
-    for item in batch:
-        item_id = item["id"]
-        match = index_by_id.get(item_id)
-        if match is not None:
-            records[match] = item
-            applied.append({"id": item_id, "action": "replaced"})
-        else:
-            index_by_id[item_id] = len(records)
-            records.append(item)
-            applied.append({"id": item_id, "action": "inserted"})
-    edited[collection] = records
-    edited.pop("verification", None)
-    warnings: list[dict[str, str]] = []
-    after_errors, _ = validate(edited, root, warnings=warnings, owned_files=(draft,))
-    if after_errors:
-        print(json.dumps({"ok": False, "errors": after_errors}, sort_keys=True)); return 1
-    serialized = (json.dumps(edited, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
-    if len(serialized) > MAX_DOCUMENT:
-        print(json.dumps({"ok": False, "errors": [{"code": "document_too_large", "path": "$", "message": f"edited draft exceeds {MAX_DOCUMENT} bytes"}]})); return 1
-    fd, temp_name = tempfile.mkstemp(prefix=".mlview-draft-", suffix=".tmp", dir=draft.parent)
-    temp_path = Path(temp_name)
-    temp_id = _fd_identity(fd)
-    try:
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(serialized); stream.flush(); os.fsync(stream.fileno())
-        try: unchanged = _read_bounded(draft) == snapshot
-        except (OSError, ValueError): unchanged = False
-        if not unchanged:
-            print(json.dumps({"ok": False, "errors": [{"code": "draft_conflict", "path": "draft", "message": "draft changed during the edit"}]})); return 1
-        if not _safe_draft_target(draft, root, lexical_draft):
-            print(json.dumps({"ok": False, "errors": [{"code": "draft_path", "path": "draft", "message": "must identify a regular non-symlink file inside the workspace"}]})); return 1
-        _match_mode(temp_name, draft)
-        os.replace(temp_name, draft)
-    finally:
-        _safe_unlink(temp_path, temp_id, root, lexical_parent=lexical_draft.parent if lexical_draft is not None else draft.parent)
+    updated = _apply_collection_upsert(edited, collection, batch)
+    if updated is None:
+        return 1
+    edited[collection], applied = updated
+    warnings = _commit_edited_draft(draft, snapshot, edited, root, lexical_draft)
+    if warnings is None:
+        return 1
     result: dict[str, Any] = {"ok": True, "errors": [], "draft": draft.relative_to(root).as_posix(), "collection": collection, "records": applied}
     if not isinstance(record, list):
         result.update(applied[0])
+    if warnings:
+        result["warnings"] = warnings
+    print(json.dumps(result, sort_keys=True)); return 0
+
+
+def _upsert_patch_draft(draft: Path, patch: Any, root: Path, *, lexical_draft: Path | None = None, relative: bool = False) -> int:
+    """Apply a multi-collection upsert patch atomically, validating the combined draft once."""
+    loaded = _load_checkpoint(draft, root, lexical_draft, relative=relative)
+    if loaded is None:
+        return 1
+    snapshot, doc = loaded
+    if not isinstance(patch, dict) or not patch:
+        print(json.dumps({"ok": False, "errors": [{"code": "arguments", "path": "patch", "message": "patch file must hold a non-empty JSON object mapping editable collections to records"}]}, sort_keys=True)); return 1
+    unknown = sorted(set(patch) - EDITABLE_COLLECTIONS)
+    if unknown:
+        shown = ", ".join(key[:100] for key in unknown)
+        print(json.dumps({"ok": False, "errors": [{"code": "arguments", "path": "patch", "message": f"unexpected patch collections: {shown}; allowed collections are {', '.join(COLLECTION_ORDER)}"}]}, sort_keys=True)); return 1
+    batches: dict[str, list[dict[str, Any]]] = {}
+    invalid: list[dict[str, Any]] = []
+    for col in COLLECTION_ORDER:
+        if col not in patch:
+            continue
+        value = patch[col]
+        if isinstance(value, list):
+            if not value:
+                invalid.append({"code": "record", "path": f"patch.{col}", "message": f"patch.{col} must hold one record object or a non-empty array of records"})
+                continue
+            col_batch = value
+            is_list = True
+        else:
+            col_batch = [value]
+            is_list = False
+        seen_ids: dict[str, int] = {}
+        for index, item in enumerate(col_batch):
+            item_path = f"patch.{col}[{index}].id" if is_list else f"patch.{col}.id"
+            if not isinstance(item, dict) or not _id(item.get("id")):
+                invalid.append({"code": "record", "path": item_path, "message": "record must be an object with a valid ID"})
+            elif item["id"] in seen_ids:
+                invalid.append({"code": "record", "path": item_path,
+                                "message": f"record ID {_shown(item['id'])} is already used by patch.{col}[{seen_ids[item['id']]}]; list each ID once per collection"})
+            else:
+                seen_ids[item["id"]] = index
+        batches[col] = col_batch
+    if invalid:
+        print(json.dumps({"ok": False, "errors": invalid}, sort_keys=True)); return 1
+    edited = dict(doc)
+    applied_by_col: dict[str, list[dict[str, str]]] = {}
+    flat_records: list[dict[str, str]] = []
+    for col in COLLECTION_ORDER:
+        if col not in batches:
+            continue
+        updated = _apply_collection_upsert(edited, col, batches[col])
+        if updated is None:
+            return 1
+        records, applied = updated
+        edited[col] = records
+        applied_by_col[col] = applied
+        for entry in applied:
+            flat_records.append({"collection": col, "id": entry["id"], "action": entry["action"]})
+    warnings = _commit_edited_draft(draft, snapshot, edited, root, lexical_draft)
+    if warnings is None:
+        return 1
+    result: dict[str, Any] = {
+        "ok": True,
+        "errors": [],
+        "draft": draft.relative_to(root).as_posix(),
+        "collections": applied_by_col,
+        "records": flat_records,
+    }
     if warnings:
         result["warnings"] = warnings
     print(json.dumps(result, sort_keys=True)); return 0
@@ -1401,7 +1542,7 @@ def _publish_locked(doc: dict[str, Any], hashes: dict[str, str], root: Path, out
         # there), bounded nesting, and a valid revision.id. The viewer refuses Refine for anything
         # else, telling the user this helper will not publish over it.
         try:
-            current_snapshot = _read_bounded(output)
+            current_snapshot = _read_bounded(output, nofollow=True)
         except _TooLarge:
             return _published_invalid(output_name, f"existing artifact exceeds {MAX_DOCUMENT} bytes")
         except OSError:
@@ -1443,7 +1584,7 @@ def _publish_locked(doc: dict[str, Any], hashes: dict[str, str], root: Path, out
         if final_errors:
             print(json.dumps({"ok": False, "errors": final_errors}, sort_keys=True)); return 1
         if current_snapshot is not None:
-            try: unchanged = _read_bounded(output) == current_snapshot
+            try: unchanged = _read_bounded(output, nofollow=True) == current_snapshot
             except (OSError, ValueError): unchanged = False
             if not unchanged:
                 print(json.dumps({"ok": False, "errors": [{"code": "revision_conflict", "path": "revision.parent", "message": "published revision changed during publication"}]})); return 1
@@ -1496,6 +1637,16 @@ def _unsafe_output_path(output_arg: PurePosixPath, root: Path) -> bool:
     return False
 
 
+def _parse_line_number(digits: str) -> int:
+    """Parse an ASCII digit token without triggering Python's int-string digit limit."""
+    stripped = digits.lstrip("0")
+    if not stripped:
+        return 0
+    if len(stripped) > 18:
+        return max(MAX_SOURCE, 10**12) + 2
+    return int(stripped)
+
+
 def _default_evidence_id(rel: str, cell: int | None, start: int, end: int) -> str:
     """A valid evidence ID derived from the path and range, for example ev-src-train.py-a454ee59-10-24.
     The slug keeps it readable; the first 8 hex digits of the path's SHA-256 keep apart paths whose
@@ -1503,7 +1654,10 @@ def _default_evidence_id(rel: str, cell: int | None, start: int, end: int) -> st
     digest = hashlib.sha256(rel.encode("utf-8", "surrogatepass")).hexdigest()[:8]
     suffix = f"-{digest}" + (f"-c{cell}" if cell is not None else "") + f"-{start}" + (f"-{end}" if end != start else "")
     slug = re.sub(r"[^A-Za-z0-9._-]+", "-", rel).strip("-.") or "file"
-    return "ev-" + slug[-(128 - len("ev-") - len(suffix)):] + suffix
+    avail = 128 - len("ev-") - len(suffix)
+    if avail <= 0:
+        return ("ev-" + suffix.lstrip("-"))[:128]
+    return "ev-" + slug[-avail:] + suffix
 
 
 def _excerpt(value: str, lines_arg: str | None, cell: int | None, evidence_id: str | None, root: Path) -> int:
@@ -1524,7 +1678,7 @@ def _excerpt(value: str, lines_arg: str | None, cell: int | None, evidence_id: s
         print(json.dumps({"ok": False, "errors": p.items}, sort_keys=True)); return 1
     rel, _file_key, text, notebook = located
     lines = _lines(text)
-    start = int(match.group(1)); end = int(match.group(2)) if match.group(2) is not None else start
+    start = _parse_line_number(match.group(1)); end = _parse_line_number(match.group(2)) if match.group(2) is not None else start
     if start < 1 or end < start or end > len(lines):
         p.add("range", "--lines", f"line range is invalid for the cited source: need 1 <= START <= END <= {len(lines)}", maxLine=len(lines))
         print(json.dumps({"ok": False, "errors": p.items}, sort_keys=True)); return 1
@@ -1547,20 +1701,143 @@ def _excerpt(value: str, lines_arg: str | None, cell: int | None, evidence_id: s
     print(json.dumps(record)); return 0
 
 
+def _excerpt_batch(args: argparse.Namespace, root: Path) -> int:
+    """Print evidence records validate would accept for a JSON array of excerpt specs. Read-only:
+    reads each underlying cited file and notebook at most once across the batch."""
+    if any(value is not None for value in (args.draft, args.lines, args.cell, args.evidence_id)):
+        print(json.dumps({"ok": False, "errors": [{"code": "arguments", "path": "--batch", "message": "excerpt --batch cannot be combined with a positional file path, --lines, --cell, or --id"}]}, sort_keys=True)); return 1
+    p = Problems()
+    batch_path = _draft_path(args.batch, root, p, label="batch")
+    raw_batch = _read_input(batch_path, p, "batch", relative=not Path(args.batch).is_absolute(), nofollow=True) if batch_path is not None else None
+    specs = _parse_input(raw_batch, p, "batch", "batch") if raw_batch is not None else _INVALID
+    if p.items:
+        print(json.dumps({"ok": False, "errors": p.items}, sort_keys=True)); return 1
+    if not isinstance(specs, list) or not specs:
+        p.add("arguments", "batch", "batch file must hold a non-empty JSON array of excerpt objects")
+        print(json.dumps({"ok": False, "errors": p.items}, sort_keys=True)); return 1
+    if len(specs) > MAX_TRACKED:
+        p.add("limit", "batch", f"batch file may request at most {MAX_TRACKED} excerpts per call")
+        print(json.dumps({"ok": False, "errors": p.items}, sort_keys=True)); return 1
+    source_cache: dict[Any, Any] = {}
+    notebook_cache: dict[Any, Any] = {}
+    lines_cache: dict[tuple[Any, int | None], list[str]] = {}
+    allowed = {"file", "lines", "line", "endLine", "cell", "id"}
+    seen_ids: dict[str, int] = {}
+    records: list[dict[str, Any]] = []
+    for index, spec in enumerate(specs):
+        item_path = f"batch[{index}]"
+        if not isinstance(spec, dict):
+            p.add("arguments", item_path, "each batch entry must be an object")
+            continue
+        unknown = sorted(set(spec) - allowed)
+        if unknown:
+            p.add("arguments", item_path, f"unexpected batch entry keys: {', '.join(key[:100] for key in unknown)}")
+            continue
+        before_item = len(p.items)
+        file_val = spec.get("file")
+        if not isinstance(file_val, str):
+            p.add("arguments", f"{item_path}.file", "must be a workspace-relative file path string")
+        start = 0
+        end = 0
+        range_path = f"{item_path}.lines"
+        if "lines" in spec and ("line" in spec or "endLine" in spec):
+            p.add("arguments", item_path, "specify either lines or line/endLine, not both")
+        elif "lines" in spec:
+            lines_val = spec["lines"]
+            match = LINES_RE.fullmatch(lines_val) if isinstance(lines_val, str) else None
+            if match is None:
+                p.add("arguments", f"{item_path}.lines", "lines must be START or START-END (one-based, inclusive)")
+            else:
+                start = _parse_line_number(match.group(1))
+                end = _parse_line_number(match.group(2)) if match.group(2) is not None else start
+        elif "line" in spec:
+            range_path = f"{item_path}.line"
+            line_val = spec["line"]
+            end_val = spec.get("endLine")
+            if not _is_int(line_val) or (end_val is not None and not _is_int(end_val)):
+                p.add("arguments", f"{item_path}.line", "line and endLine must be integers")
+            else:
+                start = line_val
+                end = line_val if end_val is None else end_val
+        else:
+            p.add("arguments", item_path, "entry requires lines or line")
+        has_cell = "cell" in spec and spec["cell"] is not None
+        cell_val = spec["cell"] if has_cell else None
+        if has_cell and not _is_int(cell_val):
+            p.add("arguments", f"{item_path}.cell", "cell must be an integer")
+        ev_id = spec.get("id")
+        if "id" in spec and ev_id is not None:
+            if not isinstance(ev_id, str) or not _id(ev_id):
+                p.add("id", f"{item_path}.id", "must match ^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+        if len(p.items) > before_item:
+            continue
+        item_p = Problems()
+        located = _cited_text(file_val, cell_val, has_cell, root, item_p, f"{item_path}.file", f"{item_path}.cell", frozenset(), source_cache, notebook_cache)
+        if Path(file_val).is_absolute() or DRIVE_RE.match(file_val):
+            for problem in item_p.items:
+                if problem["path"] == f"{item_path}.file":
+                    problem["message"] += "; pass the path relative to --workspace, as evidence[].file records it"
+        if located is None or item_p.items:
+            p.items.extend(item_p.items)
+            continue
+        rel, file_key, text, notebook = located
+        lines_key = (file_key, cell_val if notebook else None)
+        lines = lines_cache.get(lines_key)
+        if lines is None:
+            lines = _lines(text)
+            lines_cache[lines_key] = lines
+        if start < 1 or end < start or end > len(lines):
+            p.add("range", range_path, f"line range is invalid for the cited source: need 1 <= START <= END <= {len(lines)}", maxLine=len(lines))
+            continue
+        quote = "\n".join(lines[start - 1:end])
+        before_record_checks = len(p.items)
+        if len(rel) > MAX_EVIDENCE_PATH:
+            p.add("limit", f"{item_path}.file", f"must contain at most {MAX_EVIDENCE_PATH} characters, the longest evidence path a document may record")
+        elif not _encodable(rel):
+            p.add("text_encoding", f"{item_path}.file", "the path contains an unpaired surrogate (bytes that are not UTF-8), which a document cannot record")
+        if len(quote) > MAX_QUOTE:
+            p.add("limit", range_path, f"the excerpt has {len(quote)} characters; a quote holds at most {MAX_QUOTE}, so cite a narrower range")
+        elif not _encodable(quote):
+            p.add("text_encoding", range_path, "the cited lines contain an unpaired surrogate, which validate refuses in a quote; cite lines without it")
+        if len(p.items) > before_record_checks:
+            continue
+        record_id = ev_id or _default_evidence_id(rel, cell_val if notebook else None, start, end)
+        if record_id in seen_ids:
+            p.add(
+                "duplicate_id",
+                f"{item_path}.id",
+                f"evidence ID {_shown(record_id)} is already used by batch[{seen_ids[record_id]}]; pass a distinct id",
+                value=record_id,
+                firstIndex=seen_ids[record_id],
+            )
+            continue
+        seen_ids[record_id] = index
+        record: dict[str, Any] = {"id": record_id, "file": rel}
+        if notebook:
+            record["cell"] = cell_val
+        record.update({"line": start, "endLine": end, "quote": quote})
+        records.append(record)
+    if p.items:
+        print(json.dumps({"ok": False, "errors": p.items}, sort_keys=True)); return 1
+    print(json.dumps({"ok": True, "errors": [], "records": records}, sort_keys=True)); return 0
+
+
 def _main(argv: list[str] | None) -> int:
     global _UMASK
     if sys.version_info < (3, 10):
         print(json.dumps({"ok": False, "errors": [{"code": "python_version", "path": "$", "message": "Python 3.10 or newer is required"}]})); return 1
     parser = argparse.ArgumentParser()
     parser.add_argument("command", choices=("validate", "publish", "upsert", "excerpt"))
-    parser.add_argument("draft", metavar="path", help="the draft (validate, publish, upsert) or the cited project file (excerpt)")
+    parser.add_argument("draft", nargs="?", default=None, metavar="path", help="the draft (validate, publish, upsert) or the cited project file (excerpt)")
     parser.add_argument("--workspace", default="."); parser.add_argument("--output", default="workflow.mlview.json")
     parser.add_argument("--include-document", action="store_true", help="include the draft in successful validate output")
     parser.add_argument("--collection", choices=sorted(EDITABLE_COLLECTIONS))
     parser.add_argument("--record", help="JSON file holding one ID-bearing record, or an array of records for the same collection, for upsert")
+    parser.add_argument("--patch", help="upsert: JSON file mapping editable collections to a record or array of records")
     parser.add_argument("--lines", help="excerpt: one-based inclusive line range, START or START-END")
     parser.add_argument("--cell", type=int, help="excerpt: zero-based notebook cell index (.ipynb only)")
     parser.add_argument("--id", dest="evidence_id", help="excerpt: evidence ID for the printed record (default: derived from the path and range)")
+    parser.add_argument("--batch", help="excerpt: JSON file holding a non-empty array of excerpt specs")
     args = parser.parse_args(argv)
     # Read the process umask once; replacement files are given the mode a
     # plain write would have produced.
@@ -1568,21 +1845,36 @@ def _main(argv: list[str] | None) -> int:
     root = Path(args.workspace).resolve()
     if not root.is_dir():
         print(json.dumps({"ok": False, "errors": [{"code": "workspace_path", "path": "--workspace", "message": "must be an existing directory (the VS Code workspace folder that will contain the artifact)"}]})); return 1
+    if args.command in ("validate", "publish", "upsert") and args.draft is None:
+        print(json.dumps({"ok": False, "errors": [{"code": "arguments", "path": "draft", "message": f"{args.command} requires a draft path"}]}, sort_keys=True)); return 1
     if args.command == "excerpt":
+        if args.batch is not None:
+            return _excerpt_batch(args, root)
+        if args.draft is None:
+            print(json.dumps({"ok": False, "errors": [{"code": "arguments", "path": "file", "message": "excerpt requires a cited project file path or --batch"}]}, sort_keys=True)); return 1
         return _excerpt(args.draft, args.lines, args.cell, args.evidence_id, root)
     if args.command == "upsert":
-        p = Problems(); draft_path = _draft_path(args.draft, root, p)
-        if draft_path is None or args.collection is None or args.record is None:
+        p = Problems()
+        if args.patch is not None and (args.collection is not None or args.record is not None):
+            p.add("arguments", "--patch", "upsert --patch cannot be combined with --collection or --record")
+            print(json.dumps({"ok": False, "errors": p.items}, sort_keys=True)); return 1
+        draft_path = _draft_path(args.draft, root, p)
+        if draft_path is None or (args.patch is None and (args.collection is None or args.record is None)):
             if draft_path is not None:
-                p.add("arguments", "$", "upsert requires --collection and --record")
+                p.add("arguments", "$", "upsert requires --collection and --record (or --patch)")
             print(json.dumps({"ok": False, "errors": p.items}, sort_keys=True)); return 1
         # Case folding like the owned-path rule: casefold also catches the long s and Kelvin
         # sign spellings a case-insensitive volume maps onto the artifact.
         if draft_path.name.casefold().endswith(ARTIFACT_SUFFIX):
             print(json.dumps({"ok": False, "errors": [{"code": "published_target", "path": "draft", "message": "refusing to edit a published *.mlview.json artifact; copy it to a *.draft.json checkpoint first"}]})); return 1
-        record_path = _draft_path(args.record, root, p, label="record")
-        raw_record = _read_input(record_path, p, "record") if record_path is not None else None
-        record = _parse_input(raw_record, p, "record", "record") if raw_record is not None else _INVALID
+        if args.patch is not None:
+            patch_path = _draft_path(args.patch, root, p, label="patch")
+            raw_patch = _read_input(patch_path, p, "patch", relative=not Path(args.patch).is_absolute(), nofollow=True) if patch_path is not None else None
+            patch = _parse_input(raw_patch, p, "patch", "patch") if raw_patch is not None else _INVALID
+        else:
+            record_path = _draft_path(args.record, root, p, label="record")
+            raw_record = _read_input(record_path, p, "record", relative=not Path(args.record).is_absolute(), nofollow=True) if record_path is not None else None
+            record = _parse_input(raw_record, p, "record", "record") if raw_record is not None else _INVALID
         if p.items:
             print(json.dumps({"ok": False, "errors": p.items}, sort_keys=True)); return 1
         lock = draft_path.with_name(draft_path.name + ".lock")
@@ -1593,10 +1885,13 @@ def _main(argv: list[str] | None) -> int:
             print(json.dumps({"ok": False, "errors": [{"code": "draft_io", "path": "draft", "message": "could not create the draft lock"}]})); return 1
         lock_id = _fd_identity(lock_fd)
         lexical_draft = _draft_lexical_path(args.draft, root)
+        draft_relative = not Path(args.draft).is_absolute()
         try:
             try:
                 os.close(lock_fd)
-                return _upsert_draft(draft_path, args.collection, record, root, lexical_draft=lexical_draft)
+                if args.patch is not None:
+                    return _upsert_patch_draft(draft_path, patch, root, lexical_draft=lexical_draft, relative=draft_relative)
+                return _upsert_draft(draft_path, args.collection, record, root, lexical_draft=lexical_draft, relative=draft_relative)
             except OSError:
                 print(json.dumps({"ok": False, "errors": [{"code": "draft_io", "path": "draft", "message": "could not preserve the edited draft"}]})); return 1
         finally:

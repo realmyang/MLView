@@ -1279,13 +1279,12 @@ class ArtifactTests(unittest.TestCase):
         doc["coverage"]["inspectedFiles"] = inspected
 
         opened: list[Path] = []
-        real_open = Path.open
+        real_open = artifact._open_regular_read
         def tracking_open(path_self, *args, **kwargs):
-            if args and "b" in args[0] or "b" in kwargs.get("mode", ""):
-                opened.append(path_self.resolve())
+            opened.append(path_self.resolve())
             return real_open(path_self, *args, **kwargs)
 
-        with mock.patch.object(Path, "open", tracking_open):
+        with mock.patch.object(artifact, "_open_regular_read", tracking_open):
             errors, hashes = artifact.validate(doc, self.root)
 
         self.assertEqual([], errors)
@@ -1369,6 +1368,625 @@ class ArtifactTests(unittest.TestCase):
             [self.root / "sub", self.root / "sub/C:", self.root / "sub/C:/plan.draft.json"],
             seen[:3],
         )
+
+    def write_json(self, rel, payload):
+        path = self.root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        return path
+
+    def test_missing_positional_path_arguments_report_structured_errors(self):
+        for command in ("validate", "publish", "upsert"):
+            with self.subTest(command=command):
+                code, response = self.run_main(command, "--workspace", str(self.root))
+                self.assertEqual(1, code)
+                self.assertEqual([{"code": "arguments", "path": "draft", "message": f"{command} requires a draft path"}], response["errors"])
+        code, response = self.run_main("excerpt", "--workspace", str(self.root))
+        self.assertEqual(1, code)
+        self.assertEqual([{"code": "arguments", "path": "file", "message": "excerpt requires a cited project file path or --batch"}], response["errors"])
+
+    def test_excerpt_batch_reads_multiple_files_and_notebook_cells(self):
+        (self.root / "train.py").write_text("import torch\ndef train(model, data):\n    loss = model(data)\n    loss.backward()\n", encoding="utf-8")
+        (self.root / "eval.py").write_bytes(b"def evaluate(model):\r\n    return model.score()\r\n")
+        notebook = {
+            "cells": [
+                {"cell_type": "markdown", "source": ["# Overview\n"]},
+                {"cell_type": "code", "source": ["x = load()\n", "y = fit(x)\n", "save(y)"]},
+            ],
+            "metadata": {}, "nbformat": 4, "nbformat_minor": 5,
+        }
+        self.write_json("nb/run.ipynb", notebook)
+        specs = [
+            {"file": "train.py", "lines": "2-4", "id": "ev-train"},
+            {"file": "train.py", "line": 1, "cell": None},
+            {"file": "eval.py", "line": 1, "endLine": 2, "id": "ev-eval"},
+            {"file": "eval.py", "line": 2, "endLine": None, "id": "ev-eval-ret"},
+            {"file": "nb/run.ipynb", "cell": 1, "lines": "2-3", "id": "ev-nb-fit"},
+            {"file": "nb/run.ipynb", "cell": 1, "line": 1, "endLine": 1},
+        ]
+        self.write_json(".mlview/llm/r1/excerpts.json", specs)
+        before_tree = sorted(p.relative_to(self.root).as_posix() for p in self.root.rglob("*"))
+
+        code, response = self.run_raw("excerpt", "--batch", ".mlview/llm/r1/excerpts.json", "--workspace", self.root.name, cwd=self.root.parent)
+        self.assertEqual(0, code, response)
+        self.assertEqual(True, response["ok"])
+        self.assertEqual([], response["errors"])
+        records = response["records"]
+        self.assertEqual(len(specs), len(records))
+        self.assertEqual("ev-train", records[0]["id"])
+        self.assertEqual({"id": "ev-train", "file": "train.py", "line": 2, "endLine": 4,
+                          "quote": "def train(model, data):\n    loss = model(data)\n    loss.backward()"}, records[0])
+        self.assertNotIn("cell", records[1])
+        self.assertEqual(artifact._default_evidence_id("train.py", None, 1, 1), records[1]["id"])
+        self.assertEqual("import torch", records[1]["quote"])
+        self.assertEqual("def evaluate(model):\n    return model.score()", records[2]["quote"])
+        self.assertEqual({"id": "ev-eval-ret", "file": "eval.py", "line": 2, "endLine": 2, "quote": "    return model.score()"}, records[3])
+        self.assertEqual({"id": "ev-nb-fit", "file": "nb/run.ipynb", "cell": 1, "line": 2, "endLine": 3, "quote": "y = fit(x)\nsave(y)"}, records[4])
+        self.assertEqual(artifact._default_evidence_id("nb/run.ipynb", 1, 1, 1), records[5]["id"])
+        self.assertEqual({"cell": 1, "line": 1, "endLine": 1, "quote": "x = load()"},
+                         {k: records[5][k] for k in ("cell", "line", "endLine", "quote")})
+
+        # Every emitted record validates cleanly inside a WorkflowDocument and batch is read-only.
+        doc = document()
+        doc["evidence"] = records
+        doc["nodes"][0]["evidence"] = [record["id"] for record in records]
+        doc["coverage"]["inspectedFiles"] = ["train.py", "eval.py", "nb/run.ipynb"]
+        self.assertEqual([], self.validate(doc))
+        self.assertEqual(before_tree, sorted(p.relative_to(self.root).as_posix() for p in self.root.rglob("*")))
+
+    def test_excerpt_batch_caches_source_notebook_and_lines_across_entries(self):
+        (self.root / "train.py").write_text("".join(f"step_{i} = {i}\n" for i in range(40)), encoding="utf-8")
+        notebook = {
+            "cells": [{"cell_type": "code", "source": [f"cell_line_{i} = {i}\n" for i in range(30)]}],
+            "metadata": {}, "nbformat": 4, "nbformat_minor": 5,
+        }
+        self.write_json("flow.ipynb", notebook)
+        specs = [{"file": "train.py", "line": i + 1, "endLine": i + 1} for i in range(25)]
+        specs += [{"file": "flow.ipynb", "cell": 0, "lines": f"{i + 1}-{i + 2}"} for i in range(20)]
+        self.write_json("batch.json", specs)
+
+        with mock.patch.object(artifact, "_read_source", wraps=artifact._read_source) as read_source, \
+             mock.patch.object(artifact, "_read_notebook", wraps=artifact._read_notebook) as read_notebook, \
+             mock.patch.object(artifact, "_lines", wraps=artifact._lines) as split_lines:
+            code, response = self.run_main("excerpt", "--batch", "batch.json", "--workspace", str(self.root))
+        self.assertEqual(0, code, response)
+        self.assertEqual(45, len(response["records"]))
+        self.assertEqual(2, read_source.call_count)
+        self.assertEqual(1, read_notebook.call_count)
+        self.assertEqual(2, split_lines.call_count)
+
+    def test_excerpt_batch_rejects_duplicate_explicit_and_derived_ids(self):
+        (self.root / "train.py").write_text("a = 1\nb = 2\nc = 3\n", encoding="utf-8")
+        # Duplicate explicit IDs.
+        self.write_json("dup-explicit.json", [
+            {"file": "train.py", "lines": "1", "id": "ev-dup"},
+            {"file": "train.py", "lines": "2", "id": "ev-dup"},
+        ])
+        code, response = self.run_main("excerpt", "--batch", "dup-explicit.json", "--workspace", str(self.root))
+        self.assertEqual(1, code)
+        self.assertEqual([("duplicate_id", "batch[1].id")], [(e["code"], e["path"]) for e in response["errors"]])
+        self.assertEqual("ev-dup", response["errors"][0]["value"])
+        self.assertEqual(0, response["errors"][0]["firstIndex"])
+        self.assertIn("batch[0]", response["errors"][0]["message"])
+
+        # Duplicate derived IDs (same file and range expressed via lines and line/endLine).
+        self.write_json("dup-derived.json", [
+            {"file": "train.py", "lines": "1-2"},
+            {"file": "train.py", "line": 1, "endLine": 2},
+        ])
+        code, response = self.run_main("excerpt", "--batch", "dup-derived.json", "--workspace", str(self.root))
+        self.assertEqual(1, code)
+        self.assertEqual([("duplicate_id", "batch[1].id")], [(e["code"], e["path"]) for e in response["errors"]])
+        self.assertEqual(artifact._default_evidence_id("train.py", None, 1, 2), response["errors"][0]["value"])
+        self.assertEqual(0, response["errors"][0]["firstIndex"])
+        self.assertIn("batch[0]", response["errors"][0]["message"])
+
+        # Explicit ID colliding with an earlier derived ID.
+        derived = artifact._default_evidence_id("train.py", None, 1, 1)
+        self.write_json("dup-mixed.json", [
+            {"file": "train.py", "lines": "1"},
+            {"file": "train.py", "lines": "2", "id": derived},
+        ])
+        code, response = self.run_main("excerpt", "--batch", "dup-mixed.json", "--workspace", str(self.root))
+        self.assertEqual(1, code)
+        self.assertEqual([("duplicate_id", "batch[1].id")], [(e["code"], e["path"]) for e in response["errors"]])
+        self.assertEqual(derived, response["errors"][0]["value"])
+        self.assertEqual(0, response["errors"][0]["firstIndex"])
+
+    def test_excerpt_batch_validates_entries_and_collects_errors(self):
+        (self.root / "train.py").write_text("a = 1\nb = 2\n", encoding="utf-8")
+        self.write_json("empty.json", [])
+        code, response = self.run_main("excerpt", "--batch", "empty.json", "--workspace", str(self.root))
+        self.assertEqual((1, [("arguments", "batch")]), (code, [(e["code"], e["path"]) for e in response["errors"]]))
+
+        self.write_json("not-list.json", {"file": "train.py", "lines": "1"})
+        code, response = self.run_main("excerpt", "--batch", "not-list.json", "--workspace", str(self.root))
+        self.assertEqual((1, [("arguments", "batch")]), (code, [(e["code"], e["path"]) for e in response["errors"]]))
+
+        self.write_json("over-limit.json", [{"file": "train.py", "lines": "1", "id": f"ev-{i}"} for i in range(4)])
+        with mock.patch.object(artifact, "MAX_TRACKED", 3):
+            code, response = self.run_main("excerpt", "--batch", "over-limit.json", "--workspace", str(self.root))
+        self.assertEqual((1, [("limit", "batch")]), (code, [(e["code"], e["path"]) for e in response["errors"]]))
+
+        self.write_json("bad-entries.json", [
+            "not-an-object",
+            {"file": "train.py", "lines": "1", "extra": 1},
+            {"file": 123, "lines": "1"},
+            {"file": "train.py", "lines": "1", "line": 1},
+            {"file": "train.py", "lines": "1", "endLine": 1},
+            {"file": "train.py", "lines": "bad"},
+            {"file": "train.py", "line": True},
+            {"file": "train.py", "line": 1, "endLine": "2"},
+            {"file": "train.py", "endLine": 2},
+            {"file": "train.py", "lines": "1", "cell": "0"},
+            {"file": "train.py", "lines": "1", "id": "bad id"},
+            {"file": "train.py", "line": 1, "endLine": 99},
+            {"file": "train.py", "lines": "1", "cell": 0},
+        ])
+        code, response = self.run_main("excerpt", "--batch", "bad-entries.json", "--workspace", str(self.root))
+        self.assertEqual(1, code)
+        self.assertEqual([
+            ("arguments", "batch[0]"),
+            ("arguments", "batch[1]"),
+            ("arguments", "batch[2].file"),
+            ("arguments", "batch[3]"),
+            ("arguments", "batch[4]"),
+            ("arguments", "batch[5].lines"),
+            ("arguments", "batch[6].line"),
+            ("arguments", "batch[7].line"),
+            ("arguments", "batch[8]"),
+            ("arguments", "batch[9].cell"),
+            ("id", "batch[10].id"),
+            ("range", "batch[11].line"),
+            ("unexpected_cell", "batch[12].cell"),
+        ], [(e["code"], e["path"]) for e in response["errors"]])
+        self.assertEqual(3, response["errors"][11]["maxLine"])
+
+        # Absolute paths get the relative-path hint without leaking the workspace path.
+        abs_target = str(self.root / "train.py")
+        self.write_json("abs.json", [{"file": abs_target, "lines": "1"}])
+        code, response = self.run_main("excerpt", "--batch", "abs.json", "--workspace", str(self.root))
+        self.assertEqual(1, code)
+        self.assertEqual("batch[0].file", response["errors"][0]["path"])
+        self.assertTrue(response["errors"][0]["message"].endswith("; pass the path relative to --workspace, as evidence[].file records it"))
+
+        # Quote limits and unpaired surrogates in notebook cells are refused like single excerpt.
+        (self.root / "wide.py").write_text(("z" * 1000 + "\n") * 20, encoding="utf-8")
+        (self.root / "surrogate.ipynb").write_text(
+            '{"cells": [{"cell_type": "code", "source": ["x = \\"\\ud800\\"\\n"]}], "metadata": {}, "nbformat": 4, "nbformat_minor": 5}',
+            encoding="utf-8",
+        )
+        self.write_json("limits.json", [
+            {"file": "wide.py", "lines": "1-17"},
+            {"file": "surrogate.ipynb", "cell": 0, "line": 1},
+        ])
+        code, response = self.run_main("excerpt", "--batch", "limits.json", "--workspace", str(self.root))
+        self.assertEqual(1, code)
+        self.assertEqual([("limit", "batch[0].lines"), ("text_encoding", "batch[1].line")],
+                         [(e["code"], e["path"]) for e in response["errors"]])
+
+    def test_excerpt_batch_rejects_incompatible_flags_and_unsafe_batch_files(self):
+        self.write_json("batch.json", [{"file": "train.py", "lines": "1"}])
+        for extra in (["train.py"], ["--lines", "1"], ["--cell", "0"], ["--id", "ev-x"]):
+            with self.subTest(extra=extra):
+                code, response = self.run_main("excerpt", *extra, "--batch", "batch.json", "--workspace", str(self.root))
+                self.assertEqual(1, code)
+                self.assertEqual([("arguments", "--batch")], [(e["code"], e["path"]) for e in response["errors"]])
+
+        # Missing batch file.
+        code, response = self.run_main("excerpt", "--batch", "missing.json", "--workspace", str(self.root))
+        self.assertEqual((1, [("draft_not_found", "batch")]), (code, [(e["code"], e["path"]) for e in response["errors"]]))
+
+        # Outside-workspace batch file.
+        outside = self.root.parent / (self.root.name + "-batch-outside.json")
+        outside.write_text(json.dumps([{"file": "train.py", "lines": "1"}]), encoding="utf-8")
+        try:
+            code, response = self.run_main("excerpt", "--batch", str(outside), "--workspace", str(self.root))
+            self.assertEqual((1, [("draft_path", "batch")]), (code, [(e["code"], e["path"]) for e in response["errors"]]))
+            self.assertNotIn(str(outside), json.dumps(response))
+        finally:
+            outside.unlink()
+
+        # Symlink batch file and symlinked ancestor directory.
+        link = self.root / "linked-batch.json"
+        try:
+            link.symlink_to(self.root / "batch.json")
+        except OSError as exc:
+            self.skipTest(f"symlink creation unavailable: {exc}")
+        code, response = self.run_main("excerpt", "--batch", "linked-batch.json", "--workspace", str(self.root))
+        self.assertEqual((1, [("draft_path", "batch")]), (code, [(e["code"], e["path"]) for e in response["errors"]]))
+
+        real_dir = self.root / "real_batches"
+        real_dir.mkdir()
+        (real_dir / "b.json").write_text(json.dumps([{"file": "train.py", "lines": "1"}]), encoding="utf-8")
+        (self.root / "sym_batches").symlink_to(real_dir, target_is_directory=True)
+        code, response = self.run_main("excerpt", "--batch", "sym_batches/b.json", "--workspace", str(self.root))
+        self.assertEqual((1, [("draft_path", "batch")]), (code, [(e["code"], e["path"]) for e in response["errors"]]))
+
+    def test_upsert_patch_applies_all_collections_atomically_with_cross_references(self):
+        (self.root / "train.py").write_text("def train():\n    loss = compute()\n    return loss\n", encoding="utf-8")
+        (self.root / "eval.py").write_text("def evaluate(model):\n    return model.score()\n", encoding="utf-8")
+        doc = document()
+        doc["verification"] = {"files": {"train.py": "0" * 64}, "publishedAt": "2026-09-18T12:00:00Z"}
+        draft = self.write_draft(doc, ".mlview/llm/r1/draft.json")
+        patch = {
+            "findings": {
+                "id": "f-eval",
+                "title": "Evaluation score depends on model state",
+                "message": "evaluate reads model.score() directly",
+                "severity": "low",
+                "nodeIds": ["n-eval"],
+                "edgeIds": ["e-train-eval"],
+                "basis": "inferred",
+                "evidence": ["ev-eval"],
+            },
+            "edges": [
+                {
+                    "id": "e-train-eval",
+                    "source": "n",
+                    "target": "n-eval",
+                    "label": "evaluates trained model",
+                    "kind": "control",
+                    "basis": "observed",
+                    "evidence": ["ev-loss", "ev-eval"],
+                }
+            ],
+            "nodes": [
+                {"id": "n", "label": "Train model", "phase": "p", "basis": "observed", "evidence": ["ev", "ev-loss"]},
+                {"id": "n-eval", "label": "Evaluate model", "phase": "p-eval", "basis": "observed", "evidence": ["ev-eval"]},
+            ],
+            "evidence": [
+                {"id": "ev-loss", "file": "train.py", "line": 2, "endLine": 2, "quote": "    loss = compute()"},
+                {"id": "ev-eval", "file": "eval.py", "line": 1, "endLine": 2, "quote": "def evaluate(model):\n    return model.score()"},
+            ],
+            "phases": [
+                {"id": "p", "label": "Training"},
+                {"id": "p-eval", "label": "Evaluation"},
+            ],
+        }
+        self.write_json(".mlview/llm/r1/patch.json", patch)
+
+        code, response = self.run_raw(
+            "upsert", ".mlview/llm/r1/draft.json",
+            "--workspace", self.root.name,
+            "--patch", ".mlview/llm/r1/patch.json",
+            cwd=self.root.parent,
+        )
+        self.assertEqual(0, code, response)
+        self.assertEqual({
+            "ok": True,
+            "errors": [],
+            "draft": ".mlview/llm/r1/draft.json",
+            "collections": {
+                "phases": [{"id": "p", "action": "replaced"}, {"id": "p-eval", "action": "inserted"}],
+                "evidence": [{"id": "ev-loss", "action": "inserted"}, {"id": "ev-eval", "action": "inserted"}],
+                "nodes": [{"id": "n", "action": "replaced"}, {"id": "n-eval", "action": "inserted"}],
+                "edges": [{"id": "e-train-eval", "action": "inserted"}],
+                "findings": [{"id": "f-eval", "action": "inserted"}],
+            },
+            "records": [
+                {"collection": "phases", "id": "p", "action": "replaced"},
+                {"collection": "phases", "id": "p-eval", "action": "inserted"},
+                {"collection": "evidence", "id": "ev-loss", "action": "inserted"},
+                {"collection": "evidence", "id": "ev-eval", "action": "inserted"},
+                {"collection": "nodes", "id": "n", "action": "replaced"},
+                {"collection": "nodes", "id": "n-eval", "action": "inserted"},
+                {"collection": "edges", "id": "e-train-eval", "action": "inserted"},
+                {"collection": "findings", "id": "f-eval", "action": "inserted"},
+            ],
+        }, response)
+        edited = json.loads(draft.read_text(encoding="utf-8"))
+        self.assertNotIn("verification", edited)
+        self.assertEqual(["p", "p-eval"], [item["id"] for item in edited["phases"]])
+        self.assertEqual("Training", edited["phases"][0]["label"])
+        self.assertEqual(["ev", "ev-loss", "ev-eval"], [item["id"] for item in edited["evidence"]])
+        self.assertEqual(["n", "n-eval"], [item["id"] for item in edited["nodes"]])
+        self.assertEqual(["e-train-eval"], [item["id"] for item in edited["edges"]])
+        self.assertEqual(["f-eval"], [item["id"] for item in edited["findings"]])
+        self.assertEqual([], self.validate(edited))
+        self.assertFalse((draft.with_name(draft.name + ".lock")).exists())
+
+    def test_upsert_patch_reports_warnings_and_rolls_back_on_validation_error(self):
+        draft = self.write_draft(document())
+        before = draft.read_bytes()
+
+        # Validation failure (bad quote and dangling reference) leaves draft bytes untouched.
+        self.write_json("bad-patch.json", {
+            "evidence": [{"id": "ev-bad", "file": "train.py", "line": 1, "endLine": 1, "quote": "wrong"}],
+            "nodes": [{"id": "n2", "label": "N2", "phase": "missing-phase", "basis": "observed", "evidence": ["ev-bad"]}],
+        })
+        code, response = self.run_main("upsert", "draft.json", "--workspace", str(self.root), "--patch", "bad-patch.json")
+        self.assertEqual(1, code)
+        codes = {e["code"] for e in response["errors"]}
+        self.assertTrue({"quote_mismatch", "reference"} <= codes, response)
+        self.assertEqual(before, draft.read_bytes())
+        self.assertFalse(any(self.root.glob(".mlview-draft-*.tmp")))
+        self.assertFalse((self.root / "draft.json.lock").exists())
+
+        # Valid patch that introduces a hygiene warning includes warnings in output.
+        self.write_json("warn-patch.json", {
+            "evidence": {"id": "ev-unused", "file": "train.py", "line": 2, "endLine": 2, "quote": "    pass"},
+        })
+        code, response = self.run_main("upsert", "draft.json", "--workspace", str(self.root), "--patch", "warn-patch.json")
+        self.assertEqual(0, code, response)
+        self.assertEqual(["unreferenced_evidence"], [w["code"] for w in response["warnings"]])
+
+    def test_upsert_patch_rejects_invalid_shape_keys_duplicates_and_incompatible_flags(self):
+        draft = self.write_draft(document())
+        before = draft.read_bytes()
+        self.write_json("patch.json", {"phases": {"id": "p", "label": "Updated"}})
+
+        # Incompatible CLI flags.
+        for extra in (["--collection", "nodes"], ["--record", "patch.json"], ["--collection", "nodes", "--record", "patch.json"]):
+            with self.subTest(extra=extra):
+                code, response = self.run_main("upsert", "draft.json", "--workspace", str(self.root), "--patch", "patch.json", *extra)
+                self.assertEqual((1, [("arguments", "--patch")]), (code, [(e["code"], e["path"]) for e in response["errors"]]))
+
+        # Missing both --patch and --collection/--record.
+        code, response = self.run_main("upsert", "draft.json", "--workspace", str(self.root))
+        self.assertEqual((1, [("arguments", "$")]), (code, [(e["code"], e["path"]) for e in response["errors"]]))
+
+        # Empty object, non-object, unknown collection keys.
+        for payload in ({}, [], "phases", {"title": "New"}, {"nodes": [{"id": "n"}], "coverage": {}}):
+            with self.subTest(payload=payload):
+                self.write_json("bad.json", payload)
+                code, response = self.run_main("upsert", "draft.json", "--workspace", str(self.root), "--patch", "bad.json")
+                self.assertEqual((1, [("arguments", "patch")]), (code, [(e["code"], e["path"]) for e in response["errors"]]))
+                self.assertEqual(before, draft.read_bytes())
+
+        # Empty collection array, invalid record entries, and duplicate IDs inside a collection.
+        self.write_json("bad-records.json", {
+            "phases": [],
+            "evidence": "not-an-object",
+            "nodes": [
+                {"id": "n2", "label": "First", "phase": "p", "basis": "observed", "evidence": ["ev"]},
+                {"label": "Missing ID"},
+                {"id": "n2", "label": "Dup", "phase": "p", "basis": "observed", "evidence": ["ev"]},
+            ],
+            "edges": {"id": "bad id"},
+        })
+        code, response = self.run_main("upsert", "draft.json", "--workspace", str(self.root), "--patch", "bad-records.json")
+        self.assertEqual(1, code)
+        self.assertEqual([
+            ("record", "patch.phases"),
+            ("record", "patch.evidence.id"),
+            ("record", "patch.nodes[1].id"),
+            ("record", "patch.nodes[2].id"),
+            ("record", "patch.edges.id"),
+        ], [(e["code"], e["path"]) for e in response["errors"]])
+        self.assertEqual(before, draft.read_bytes())
+
+    def test_upsert_patch_guards_published_lock_conflict_checkpoint_and_symlinks(self):
+        # 1. Published artifact refusal (including uppercase spelling).
+        self.assertEqual(0, self.run_cli("publish", document(), output="Diagram.MLVIEW.JSON").returncode)
+        published = self.root / "Diagram.MLVIEW.JSON"
+        pub_before = published.read_bytes()
+        self.write_json("patch.json", {"phases": {"id": "p", "label": "Changed"}})
+        code, response = self.run_main("upsert", "Diagram.MLVIEW.JSON", "--workspace", str(self.root), "--patch", "patch.json")
+        self.assertEqual((1, "published_target"), (code, response["errors"][0]["code"]))
+        self.assertEqual(pub_before, published.read_bytes())
+        self.assertFalse((self.root / "Diagram.MLVIEW.JSON.lock").exists())
+
+        # 2. Existing lock refusal.
+        draft = self.write_draft(document())
+        before = draft.read_bytes()
+        lock = self.root / "draft.json.lock"
+        lock.write_text("", encoding="utf-8")
+        code, response = self.run_main("upsert", "draft.json", "--workspace", str(self.root), "--patch", "patch.json")
+        self.assertEqual((1, "draft_locked"), (code, response["errors"][0]["code"]))
+        self.assertTrue(lock.exists())
+        self.assertEqual(before, draft.read_bytes())
+        lock.unlink()
+
+        # 3. Concurrent non-cooperating draft modification conflict.
+        changed = document(); changed["title"] = "External patch race"
+        real_validate = artifact.validate
+        calls = 0
+        def race_validate(doc, root, **kwargs):
+            nonlocal calls
+            calls += 1
+            res = real_validate(doc, root, **kwargs)
+            if calls == 2:
+                draft.write_text(json.dumps(changed), encoding="utf-8")
+            return res
+        stdout = StringIO()
+        with mock.patch.object(artifact, "validate", side_effect=race_validate), redirect_stdout(stdout):
+            code = artifact._upsert_patch_draft(draft, {"phases": {"id": "p", "label": "Updated"}}, self.root)
+        self.assertEqual(1, code)
+        self.assertEqual("draft_conflict", json.loads(stdout.getvalue())["errors"][0]["code"])
+        self.assertEqual("External patch race", json.loads(draft.read_text(encoding="utf-8"))["title"])
+        self.assertFalse(any(self.root.glob(".mlview-draft-*.tmp")))
+
+        # 4. Invalid checkpoint and duplicate IDs in existing collection.
+        bad_doc = document(); bad_doc["nodes"][0]["phase"] = "missing"
+        self.write_draft(bad_doc, "bad.draft.json")
+        code, response = self.run_main("upsert", "bad.draft.json", "--workspace", str(self.root), "--patch", "patch.json")
+        self.assertEqual((1, "checkpoint_invalid"), (code, response["errors"][0]["code"]))
+
+        dup_doc = document()
+        dup_doc["nodes"].append({"id": "n", "label": "Dup", "phase": "p", "basis": "observed", "evidence": ["ev"]})
+        dup_draft = self.write_draft(dup_doc, "dup.draft.json")
+        stdout = StringIO()
+        with mock.patch.object(artifact, "validate", return_value=([], {})), redirect_stdout(stdout):
+            code = artifact._upsert_patch_draft(dup_draft, {"nodes": {"id": "n2", "label": "New", "phase": "p", "basis": "observed", "evidence": ["ev"]}}, self.root)
+        self.assertEqual(1, code)
+        self.assertEqual("checkpoint_invalid", json.loads(stdout.getvalue())["errors"][0]["code"])
+
+        # 5. Outside-workspace, missing, and invalid-JSON patch files.
+        draft = self.write_draft(document())
+        code, response = self.run_main("upsert", "draft.json", "--workspace", str(self.root), "--patch", "missing-patch.json")
+        self.assertEqual((1, [("draft_not_found", "patch")]), (code, [(e["code"], e["path"]) for e in response["errors"]]))
+        (self.root / "bad-json-patch.json").write_text('{"phases": ', encoding="utf-8")
+        code, response = self.run_main("upsert", "draft.json", "--workspace", str(self.root), "--patch", "bad-json-patch.json")
+        self.assertEqual((1, [("invalid_json", "patch")]), (code, [(e["code"], e["path"]) for e in response["errors"]]))
+        outside = self.root.parent / (self.root.name + "-outside-patch.json")
+        outside.write_text(json.dumps({"phases": {"id": "p", "label": "X"}}), encoding="utf-8")
+        try:
+            code, response = self.run_main("upsert", "draft.json", "--workspace", str(self.root), "--patch", str(outside))
+            self.assertEqual((1, [("draft_path", "patch")]), (code, [(e["code"], e["path"]) for e in response["errors"]]))
+            self.assertNotIn(str(outside), json.dumps(response))
+        finally:
+            outside.unlink()
+
+        # 6. Symlink guards on draft target, patch file, and late _safe_draft_target check.
+        sym_patch = self.root / "sym-patch.json"
+        try:
+            sym_patch.symlink_to(self.root / "patch.json")
+        except OSError as exc:
+            self.skipTest(f"symlink creation unavailable: {exc}")
+        code, response = self.run_main("upsert", "draft.json", "--workspace", str(self.root), "--patch", "sym-patch.json")
+        self.assertEqual((1, [("draft_path", "patch")]), (code, [(e["code"], e["path"]) for e in response["errors"]]))
+
+        sym_draft = self.root / "sym-draft.json"
+        sym_draft.symlink_to(draft)
+        code, response = self.run_main("upsert", "sym-draft.json", "--workspace", str(self.root), "--patch", "patch.json")
+        self.assertEqual((1, [("draft_path", "draft")]), (code, [(e["code"], e["path"]) for e in response["errors"]]))
+
+        safe_calls = 0
+        real_safe = artifact._safe_draft_target
+        def turn_unsafe_late(target_draft, root, lexical_draft=None):
+            nonlocal safe_calls
+            safe_calls += 1
+            if safe_calls >= 2:
+                return False
+            return real_safe(target_draft, root, lexical_draft)
+        with mock.patch.object(artifact, "_safe_draft_target", side_effect=turn_unsafe_late):
+            code, response = self.run_main("upsert", "draft.json", "--workspace", str(self.root), "--patch", "patch.json")
+        self.assertEqual((1, [("draft_path", "draft")]), (code, [(e["code"], e["path"]) for e in response["errors"]]))
+        self.assertEqual("Train", json.loads(draft.read_text(encoding="utf-8"))["phases"][0]["label"])
+
+    def test_excerpt_and_batch_handle_huge_line_numbers_without_internal_error(self):
+        (self.root / "train.py").write_text("a = 1\nb = 2\n", encoding="utf-8")
+        huge = "9" * 5000
+        zeros = "0" * 5000
+
+        code, response = self.run_main("excerpt", "train.py", "--lines", f"1-{huge}", "--workspace", str(self.root))
+        self.assertEqual(1, code)
+        self.assertEqual([("range", "--lines")], [(e["code"], e["path"]) for e in response["errors"]])
+        self.assertEqual(3, response["errors"][0]["maxLine"])
+
+        self.write_json("huge-batch.json", [
+            {"file": "train.py", "lines": huge},
+            {"file": "train.py", "lines": zeros},
+            {"file": "train.py", "lines": "bad"},
+        ])
+        code, response = self.run_main("excerpt", "--batch", "huge-batch.json", "--workspace", str(self.root))
+        self.assertEqual(1, code)
+        self.assertEqual([
+            ("range", "batch[0].lines"),
+            ("range", "batch[1].lines"),
+            ("arguments", "batch[2].lines"),
+        ], [(e["code"], e["path"]) for e in response["errors"]])
+        self.assertEqual(3, response["errors"][0]["maxLine"])
+        self.assertEqual(3, response["errors"][1]["maxLine"])
+
+        # Direct _default_evidence_id call with huge line numbers still returns a valid <=128-char ID.
+        bounded_id = artifact._default_evidence_id("train.py", 0, 1, 10**130)
+        self.assertLessEqual(len(bounded_id), 128)
+        self.assertIsNotNone(artifact.ID_RE.fullmatch(bounded_id))
+
+    def test_posix_fifo_inputs_and_outputs_fail_without_blocking(self):
+        if os.name == "nt" or not hasattr(os, "mkfifo"):
+            self.skipTest("POSIX mkfifo unavailable")
+        draft_fifo = self.root / "draft.fifo.json"
+        output_fifo = self.root / "pipe.mlview.json"
+        os.mkfifo(draft_fifo)
+        os.mkfifo(output_fifo)
+
+        for command in ("validate", "publish"):
+            with self.subTest(command=command):
+                proc = subprocess.run(
+                    [sys.executable, str(HELPER), command, str(draft_fifo), "--workspace", str(self.root)],
+                    capture_output=True, text=True, timeout=5,
+                )
+                self.assertEqual(1, proc.returncode, proc.stdout)
+                response = json.loads(proc.stdout)
+                self.assertEqual([("draft_path", "draft")], [(e["code"], e["path"]) for e in response["errors"]])
+
+        # A symlink pointing to a regular draft file remains accepted by validate, while a symlink to a FIFO is refused.
+        valid_draft = self.write_draft(document(), "valid.draft.json")
+        sym_regular = self.root / "sym-valid.draft.json"
+        sym_fifo = self.root / "sym-fifo.draft.json"
+        sym_regular.symlink_to(valid_draft)
+        sym_fifo.symlink_to(draft_fifo)
+        code, response = self.run_main("validate", str(sym_regular), "--workspace", str(self.root))
+        self.assertEqual(0, code, response)
+        proc = subprocess.run(
+            [sys.executable, str(HELPER), "validate", str(sym_fifo), "--workspace", str(self.root)],
+            capture_output=True, text=True, timeout=5,
+        )
+        self.assertEqual(1, proc.returncode, proc.stdout)
+        self.assertEqual([("draft_path", "draft")], [(e["code"], e["path"]) for e in json.loads(proc.stdout)["errors"]])
+
+        # Existing FIFO at --output exits immediately with published_invalid and leaves no stale lock.
+        proc = subprocess.run(
+            [sys.executable, str(HELPER), "publish", str(valid_draft), "--workspace", str(self.root), "--output", "pipe.mlview.json"],
+            capture_output=True, text=True, timeout=5,
+        )
+        self.assertEqual(1, proc.returncode, proc.stdout)
+        response = json.loads(proc.stdout)
+        self.assertEqual([("published_invalid", "pipe.mlview.json")], [(e["code"], e["path"]) for e in response["errors"]])
+        self.assertFalse((self.root / "pipe.mlview.json.lock").exists())
+
+        # nofollow=True rejects a symlink directly at open time (closing TOCTOU windows).
+        p = artifact.Problems()
+        self.assertIsNone(artifact._read_input(sym_regular, p, "patch", nofollow=True))
+        self.assertEqual([("draft_path", "patch")], [(e["code"], e["path"]) for e in p.items])
+
+    def test_absolute_boomerang_symlink_path_is_rejected_by_draft_path(self):
+        with tempfile.TemporaryDirectory() as outside_dir:
+            outside = Path(outside_dir)
+            hop = self.root / "hop"
+            back = outside / "back"
+            alias = outside / "ws-alias"
+            parent_hop = self.root / "parent-hop"
+            parent_alias = outside / "parent-alias"
+            sub = self.root / "sub"
+            sub.mkdir()
+            sym_sub = self.root / "sym-sub"
+            sub_alias = outside / "sub-alias"
+            try:
+                hop.symlink_to(outside, target_is_directory=True)
+                back.symlink_to(self.root, target_is_directory=True)
+                alias.symlink_to(self.root, target_is_directory=True)
+                parent_hop.symlink_to(self.root.parent, target_is_directory=True)
+                parent_alias.symlink_to(self.root.parent, target_is_directory=True)
+                sym_sub.symlink_to(sub, target_is_directory=True)
+                sub_alias.symlink_to(sub, target_is_directory=True)
+            except OSError as exc:
+                self.skipTest(f"symlink creation unavailable: {exc}")
+
+            draft = self.write_draft(document(), "draft.json")
+            self.write_json("patch.json", {"phases": {"id": "p", "label": "Boomerang"}})
+            self.write_json("batch.json", [{"file": "train.py", "lines": "1"}])
+            bad_prefixes = [
+                self.root / "hop" / "back",
+                self.root / "parent-hop" / self.root.name,
+                self.root / "hop" / "back" / "sub" / "..",
+                self.root / "sym-sub" / "..",
+                sub_alias / "..",
+            ]
+            for prefix in bad_prefixes:
+                with self.subTest(prefix=str(prefix)):
+                    code, response = self.run_main("upsert", str(prefix / "draft.json"), "--workspace", str(self.root), "--patch", "patch.json")
+                    self.assertEqual((1, [("draft_path", "draft")]), (code, [(e["code"], e["path"]) for e in response["errors"]]))
+
+                    code, response = self.run_main("upsert", "draft.json", "--workspace", str(self.root), "--patch", str(prefix / "patch.json"))
+                    self.assertEqual((1, [("draft_path", "patch")]), (code, [(e["code"], e["path"]) for e in response["errors"]]))
+
+                    code, response = self.run_main("excerpt", "--batch", str(prefix / "batch.json"), "--workspace", str(self.root))
+                    self.assertEqual((1, [("draft_path", "batch")]), (code, [(e["code"], e["path"]) for e in response["errors"]]))
+
+            # Clean external aliases of the workspace root / parent and non-symlink sub/.. remain accepted.
+            for good_batch in (
+                alias / "batch.json",
+                parent_alias / self.root.name / "batch.json",
+                self.root / "sub" / ".." / "batch.json",
+            ):
+                with self.subTest(good_batch=str(good_batch)):
+                    code, response = self.run_main("excerpt", "--batch", str(good_batch), "--workspace", str(self.root))
+                    self.assertEqual(0, code, response)
+            self.assertEqual("Train", json.loads(draft.read_text(encoding="utf-8"))["phases"][0]["label"])
 
 
 if __name__ == "__main__": unittest.main()

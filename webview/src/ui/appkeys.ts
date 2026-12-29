@@ -63,6 +63,12 @@ export interface KeyContext {
   closeOverview(): boolean;
   /** Open or close the phase overview (Shift+0). */
   toggleOverview(): void;
+  /** Switch between the canvas and the list view (`v`). */
+  toggleViewMode(): void;
+  /** True when the list view is active rather than the canvas. */
+  isListView?(): boolean;
+  /** Leave the active diagram surface on Escape when nothing else is left to dismiss. */
+  blurActiveSurface?(): boolean;
   /** The review walk. */
   walking(): boolean;
   /** End the walk; false when it was not running. */
@@ -101,13 +107,15 @@ export function commandPortFor(ctx: KeyContext): CommandPort {
       // The open bottom panel collapses to its tab strip before anything on the canvas
       // is undone: the selection it shows stays selected.
       else if (ctx.collapseSheet()) return true;
-      else if (ctx.view().isFocusLocked) ctx.view().toggleFocusMode(ctx.selection());
+      else if (!(ctx.isListView && ctx.isListView()) && ctx.view().isFocusLocked) ctx.view().toggleFocusMode(ctx.selection());
       else if (ctx.selection()) {
         // A connection reached with `e` still holds DOM focus, and focus alone
         // is a flow trigger. Clearing the selection without blurring would leave
         // it emphasised, focused and stripped of every port and charge.
         ctx.view().blurFocusedEdge();
         ctx.clearSelection();
+      } else if (ctx.blurActiveSurface) {
+        return ctx.blurActiveSurface();
       } else {
         // Leave the canvas. When the focus is already off it, there is nothing left for this
         // Escape to do here, and the key goes on to VS Code.
@@ -130,6 +138,7 @@ export function commandPortFor(ctx: KeyContext): CommandPort {
     toggleFocusMode: () => ctx.view().toggleFocusMode(ctx.selection()),
     zoomToSelection: () => ctx.zoomToSelection(),
     overview: () => ctx.toggleOverview(),
+    toggleViewMode: () => ctx.toggleViewMode(),
     toggleLegend: () => ctx.toggleLegend(),
     toggleFlow: () => ctx.toggleFlow(),
     // A flow settles after two passes; Shift+A runs it again from its first pass.

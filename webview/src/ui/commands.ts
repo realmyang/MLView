@@ -24,6 +24,8 @@ export interface CommandPort {
   zoomToSelection(): void;
   /** Open or close the phase overview (Shift+0). */
   overview(): void;
+  /** Switch between the canvas and the list view (`v`). */
+  toggleViewMode(): void;
   toggleLegend(): void;
   toggleFlow(): void;
   /** Play the settled flow again (Shift+A). */
@@ -90,6 +92,7 @@ export function canvasCommands(port: CommandPort): KeyCommands {
     toggleFocusMode: () => port.toggleFocusMode(),
     zoomToSelection: () => port.zoomToSelection(),
     overview: () => port.overview(),
+    toggleViewMode: () => port.toggleViewMode(),
     toggleLegend: () => port.toggleLegend(),
     toggleFlow: () => port.toggleFlow(),
     replayFlow: () => port.replayFlow(),

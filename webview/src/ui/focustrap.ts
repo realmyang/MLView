@@ -54,13 +54,24 @@ export function trapTab(container: HTMLElement, ev: KeyboardEvent): boolean {
   return true;
 }
 
+function isHiddenInDom(element: HTMLElement): boolean {
+  for (let node: HTMLElement | null = element; node; node = node.parentElement) {
+    if (node.hidden) return true;
+  }
+  return false;
+}
+
 /**
  * Where the focus goes back to when a surface closes: the element that had it when the surface
  * opened, if it is still in the document and can take it; otherwise `fallback`.
  */
 export function restoreFocus(previous: HTMLElement | null, fallback: HTMLElement | null): void {
   const usable = (element: HTMLElement | null): element is HTMLElement =>
-    !!element && element.isConnected && !(element as HTMLButtonElement).disabled && typeof element.focus === 'function';
+    !!element &&
+    element.isConnected &&
+    !isHiddenInDom(element) &&
+    !(element as HTMLButtonElement).disabled &&
+    typeof element.focus === 'function';
   const attempt = (element: HTMLElement | null): boolean => {
     if (!usable(element) || element === element.ownerDocument.body) return false;
     try {

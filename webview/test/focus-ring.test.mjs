@@ -314,3 +314,99 @@ test('focus rings on expanded issue details, More menu items, and in-view phase 
   }
   assert.deepEqual(failures, []);
 });
+
+test('List view focus rings and active selection/walk left borders clear 3:1 across all eight harness themes', async () => {
+  const tokens = await css('tokens.css');
+  const list = await css('list.css');
+  const light = block(tokens, LIGHT_ROOT);
+  const root = block(tokens, '.mlv-root');
+  const kinds = { dark: block(tokens, DARK_BODY), hc: block(tokens, HC_BODY) };
+
+  const bar = block(list, '.mlv-listview__bar');
+  const phaseHead = block(list, '.mlv-listview__phasehead');
+  const row = block(list, '.mlv-listview__row');
+  const rowSelected = block(list, '.mlv-listview__row.is-selected');
+  const rowWalk = block(list, '.mlv-listview__row.is-walk');
+  const detail = block(list, '.mlv-listview__detail');
+  const quote = block(list, '.mlv-listview__quote');
+  const quoteWalk = block(list, '.mlv-listview__quote.is-walk');
+
+  const themes = await harnessThemes();
+  const failures = [];
+  for (const theme of Object.values(themes)) {
+    const vars = { ...theme.vars, ...light, ...(kinds[theme.kind] || {}), ...root };
+    const bg = colour('var(--mlv-bg)', vars);
+    const surface = over(colour('var(--mlv-surface)', vars), bg);
+    const surface2OnSurface = over(colour('var(--mlv-surface-2)', vars), surface);
+    const plate = over(colour(phaseHead.background, vars), surface);
+    const walkRowGround =
+      theme.kind === 'hc'
+        ? surface
+        : over(colour(rowWalk.background, vars), surface);
+
+    // 1. List toolbar (.mlv-listview__bar) focus ring on resting surface and hovered surface-2.
+    {
+      const ring = colour(bar['--mlv-focus'] || 'var(--mlv-focus)', vars);
+      for (const [where, ground] of [['surface', surface], ['hover', surface2OnSurface]]) {
+        const ratio = contrast(over(ring, ground), ground);
+        if (ratio < 3) failures.push(`${theme.label}: .mlv-listview__bar (${where}) focus ring is ${ratio.toFixed(2)}:1`);
+      }
+    }
+
+    // 2. Phase header (.mlv-listview__phasehead) focus ring on plate ground.
+    {
+      const ring = colour(phaseHead['--mlv-focus'] || 'var(--mlv-focus)', vars);
+      const ratio = contrast(over(ring, plate), plate);
+      if (ratio < 3) failures.push(`${theme.label}: .mlv-listview__phasehead focus ring is ${ratio.toFixed(2)}:1`);
+    }
+
+    // 3. Row focus ring on resting surface, selected/hover surface-2, walk wash, and exceptions bg.
+    {
+      const resolveIn = (expr, localDecls) => {
+        const overridden = localDecls['--mlv-focus'];
+        if (expr === 'var(--mlv-focus)' && overridden) return colour(overridden, vars);
+        return colour(expr, vars);
+      };
+      const ring = resolveIn('var(--mlv-focus)', row);
+      for (const [where, ground] of [
+        ['surface', surface],
+        ['hover/selected', surface2OnSurface],
+        ['walk', walkRowGround],
+        ['exceptions bg', bg],
+      ]) {
+        const ratio = contrast(over(ring, ground), ground);
+        if (ratio < 3) failures.push(`${theme.label}: .mlv-listview__rowmain (${where}) focus ring is ${ratio.toFixed(2)}:1`);
+      }
+
+      // Active left border indicators on .is-selected and .is-walk rows.
+      const selBorder = resolveIn(rowSelected['border-left-color'], row);
+      const selRatio = contrast(over(selBorder, surface2OnSurface), surface2OnSurface);
+      if (selRatio < 3) failures.push(`${theme.label}: .mlv-listview__row.is-selected border-left is ${selRatio.toFixed(2)}:1`);
+
+      const walkBorder = resolveIn(rowWalk['border-left-color'], row);
+      const walkRatio = contrast(over(walkBorder, walkRowGround), walkRowGround);
+      if (walkRatio < 3) failures.push(`${theme.label}: .mlv-listview__row.is-walk border-left is ${walkRatio.toFixed(2)}:1`);
+    }
+
+    // 4. Detail drawer & inline quote focus rings + active walk quote border on --mlv-bg.
+    {
+      const detailRing = colour(detail['--mlv-focus'] || 'var(--mlv-focus)', vars);
+      const detailRatio = contrast(over(detailRing, bg), bg);
+      if (detailRatio < 3) failures.push(`${theme.label}: .mlv-listview__detail focus ring is ${detailRatio.toFixed(2)}:1`);
+
+      const quoteRing = colour(quote['--mlv-focus'] || 'var(--mlv-focus)', vars);
+      const quoteRatio = contrast(over(quoteRing, bg), bg);
+      if (quoteRatio < 3) failures.push(`${theme.label}: .mlv-listview__quote focus ring is ${quoteRatio.toFixed(2)}:1`);
+
+      const walkBorderMatch = /var\([^)]+\)/.exec(quoteWalk['border-left'] || '');
+      assert.ok(walkBorderMatch, '.mlv-listview__quote.is-walk sets a token border-left colour');
+      const walkExpr = walkBorderMatch[0] === 'var(--mlv-focus)' && quote['--mlv-focus']
+        ? quote['--mlv-focus']
+        : walkBorderMatch[0];
+      const quoteWalkBorder = colour(walkExpr, vars);
+      const quoteWalkRatio = contrast(over(quoteWalkBorder, bg), bg);
+      if (quoteWalkRatio < 3) failures.push(`${theme.label}: .mlv-listview__quote.is-walk border-left is ${quoteWalkRatio.toFixed(2)}:1`);
+    }
+  }
+  assert.deepEqual(failures, []);
+});

@@ -7,7 +7,7 @@
  */
 
 import { GraphIndex } from '../layout/model.js';
-import { renderChrome, renderRail } from './surfaces.js';
+import { renderChrome, renderListView, renderRail } from './surfaces.js';
 import type { App } from '../app.js';
 import type { MLGraph, ViewState } from '../types.js';
 
@@ -47,6 +47,7 @@ export function setGraph(app: App, graph: MLGraph, preserve?: Partial<ViewState>
   renderChrome(app);
   renderRail(app);
   app.view.applySelection(app.selection);
+  renderListView(app);
   if (app.search) app.search.refresh();
   if (announce) {
     // The nouns the diagram prints (steps, findings), each count with

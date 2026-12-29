@@ -222,6 +222,9 @@ export interface Filters {
  */
 export type RailTab = 'about' | 'issues' | 'inspector' | 'outline';
 
+/** Which primary diagram surface is shown: the 2D canvas or the vertical list view. */
+export type ViewMode = 'canvas' | 'list';
+
 export interface ViewState {
   viewport: Viewport;
   selection: Sel | null;
@@ -246,6 +249,8 @@ export interface ViewState {
   flow?: boolean;
   /** Optional: the legend panel's open state, remembered per viewer. */
   legendOpen?: boolean;
+  /** Optional: the active diagram view mode. Absent at its default (`canvas`). */
+  viewMode?: 'list';
   /**
    * The authored revision id the viewport belongs to, written once a revision
    * is shown and absent before. A remounted viewer restores `viewport` instead

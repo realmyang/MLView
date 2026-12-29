@@ -14,6 +14,7 @@
 import { add, el, iconButton, on } from '../dom.js';
 import { uiIcon } from '../icons.js';
 import { keyLabel } from './platform.js';
+import type { ViewMode } from '../types.js';
 
 /** The three exports the menu offers, all of the whole diagram. */
 export type ExportActionId = 'svg' | 'png' | 'copy-svg';
@@ -28,6 +29,7 @@ export type MoreItemId =
   | 'flow'
   | 'phaseindex'
   | 'rail'
+  | 'listview'
   | 'fit'
   | 'zoomsel'
   | ExportActionId
@@ -64,6 +66,7 @@ const ITEMS: ItemSpec[] = [
   // `b` on the canvas, a plain key: the canvas leaves every Ctrl or Cmd chord but the find key to
   // the workbench (`handleCanvasKey` in ui/keymap.ts).
   { id: 'rail', label: 'Side panel', icon: 'rail', keys: 'B', check: true },
+  { id: 'listview', label: 'List view', icon: 'listview', keys: 'V', check: true },
   { id: 'fit', label: 'Fit the whole diagram', icon: 'fit', group: true },
   { id: 'zoomsel', label: 'Zoom to the selection', icon: 'target', keys: 'Z' },
   { id: 'svg', label: 'Export SVG…', icon: 'image', group: true },
@@ -98,6 +101,8 @@ export interface MoreMenuState {
   /** The phase overview is open (the item reads "Close the phase overview"). */
   overviewOpen: boolean;
   railOpen: boolean;
+  /** The active diagram view mode (`canvas` or `list`). */
+  viewMode: ViewMode;
   /** The review walk is running (the item reads "End the review"). */
   walking: boolean;
   /** The rail item is "Side panel" while docked and "Bottom panel" as a sheet. */
@@ -254,6 +259,9 @@ export class MoreMenu {
         if (label) label.textContent = s.railMode === 'sheet' ? 'Bottom panel' : 'Side panel';
         item.title = s.railMode === 'sheet' ? 'Open or collapse the bottom panel' : 'Show or hide the side panel';
       }
+      if (id === 'listview') {
+        item.title = s.viewMode === 'list' ? 'Switch back to the canvas view (V)' : 'Switch to the list view (V)';
+      }
       if (id === 'overview') {
         const label = item.querySelector('.mlv-moremenu__label');
         if (label) label.textContent = s.overviewOpen ? 'Close the phase overview' : 'Phase overview';
@@ -263,7 +271,13 @@ export class MoreMenu {
         item.disabled = !s.canExport;
       }
       if (spec.check) {
-        const on_ = id === 'legend' ? s.legendOpen : id === 'flow' ? s.flowOn : id === 'phaseindex' ? s.phaseIndexShown && !s.phaseIndexUnavailable : id === 'exceptions' ? s.exceptionsOn : s.railOpen;
+        const on_ =
+          id === 'legend' ? s.legendOpen
+          : id === 'flow' ? s.flowOn
+          : id === 'phaseindex' ? s.phaseIndexShown && !s.phaseIndexUnavailable
+          : id === 'exceptions' ? s.exceptionsOn
+          : id === 'listview' ? s.viewMode === 'list'
+          : s.railOpen;
         item.setAttribute('aria-checked', on_ ? 'true' : 'false');
       }
       if (id === 'phaseindex') {
