@@ -823,6 +823,7 @@
  * pattern puts the roving tabindex on the item itself. */
 .mlv-outline__item {
   outline: none;
+  padding-left: calc(var(--mlv-outline-depth, 0) * var(--mlv-s5));
 }
 
 .mlv-outline__item:focus-visible > .mlv-outline__row {

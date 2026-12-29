@@ -871,13 +871,13 @@ test('removing the owning folder in a multi-root workspace clears citations, sto
   panel.fire({ v: 1, type: 'ready' });
   await helpers.tick();
   assert.equal(validations, 1);
-  assert.ok((vscode.__recorded.contexts.get('mlview.citedFiles') || []).length > 0);
+  await helpers.waitFor(() => (vscode.__recorded.contexts.get('mlview.citedFiles') || []).length > 0, 'citedFiles was not populated');
   assert.equal(vscode.__recorded.watchers.length, 1);
 
   // Remove folder B while keeping folder A open.
   vscode.workspace.updateWorkspaceFolders(1, 1);
   await helpers.waitFor(() => /MLView cannot draw this file/.test(panel.webview.html), 'panel did not transition to the folder notice');
-  assert.deepEqual(vscode.__recorded.contexts.get('mlview.citedFiles'), []);
+  await helpers.waitFor(() => Array.isArray(vscode.__recorded.contexts.get('mlview.citedFiles')) && vscode.__recorded.contexts.get('mlview.citedFiles').length === 0, 'citedFiles was not cleared on folder removal');
   assert.equal(vscode.__recorded.watchers.length, 0, 'watchers are disposed when no diagram remains in the workspace');
   assert.equal(panel.webview.options.enableScripts, false);
   await settle();
@@ -888,7 +888,7 @@ test('removing the owning folder in a multi-root workspace clears citations, sto
   await helpers.waitFor(() => /mountWorkflow/.test(panel.webview.html), 'panel did not redraw once the folder returned');
   panel.fire({ v: 1, type: 'ready' });
   await helpers.waitFor(() => helpers.shownRevision(panel) === 'r1', 'redrawn diagram did not post its workflow');
-  assert.ok((vscode.__recorded.contexts.get('mlview.citedFiles') || []).length > 0);
+  await helpers.waitFor(() => (vscode.__recorded.contexts.get('mlview.citedFiles') || []).length > 0, 'citedFiles was not restored on folder re-add');
 });
 
 test('settle awaits an active initial load, and refineWorkflow settles pending disk changes before copying', async () => {
@@ -1248,7 +1248,7 @@ test('foldersChanged clears stale citations and realToRel immediately when switc
   });
   const { panel, root } = fixture;
   const oldFile = path.join(root, 'source.py');
-  assert.ok((vscode.__recorded.contexts.get('mlview.citedFiles') || []).includes(oldFile));
+  await helpers.waitFor(() => (vscode.__recorded.contexts.get('mlview.citedFiles') || []).includes(oldFile), 'initial citedFiles did not include oldFile');
 
   // Add inner folder 'sub' which does NOT contain source.py, so revalidation will fail.
   // Before and after failed revalidation, citations from the old folder must not resolve against 'sub/source.py'.

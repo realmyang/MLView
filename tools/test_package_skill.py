@@ -2,6 +2,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -98,8 +99,8 @@ class PackageSkillTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "dir"
             path.mkdir()
-            mount_stat = mock.Mock(st_reparse_tag=0xA0000003)
-            cloud_stat = mock.Mock(st_reparse_tag=0x9000001A)
+            mount_stat = mock.Mock(st_mode=stat.S_IFDIR, st_reparse_tag=0xA0000003)
+            cloud_stat = mock.Mock(st_mode=stat.S_IFDIR, st_reparse_tag=0x9000001A)
             with mock.patch.object(packager.os, "name", "nt"), \
                  mock.patch.object(packager.os, "lstat", return_value=mount_stat):
                 self.assertTrue(packager.is_link(path))

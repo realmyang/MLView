@@ -2,6 +2,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1104,8 +1105,8 @@ class ArtifactTests(unittest.TestCase):
     def test_unsafe_output_path_detects_ntfs_junction_and_reparse_tags(self):
         out_dir = self.root / "linked"
         out_dir.mkdir()
-        mount_stat = mock.Mock(st_reparse_tag=0xA0000003)
-        cloud_stat = mock.Mock(st_reparse_tag=0x9000001A)
+        mount_stat = mock.Mock(st_mode=stat.S_IFDIR, st_reparse_tag=0xA0000003)
+        cloud_stat = mock.Mock(st_mode=stat.S_IFDIR, st_reparse_tag=0x9000001A)
         with mock.patch.object(artifact.os, "name", "nt"), \
              mock.patch.object(artifact.os, "lstat", return_value=mount_stat):
             self.assertTrue(artifact._is_link(out_dir))
