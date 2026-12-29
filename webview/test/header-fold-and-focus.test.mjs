@@ -355,6 +355,79 @@ test('Ctrl+F in the shortcut sheet and Cmd+F in the Refine… popover keep the f
   }
 });
 
+test('Escape from header, docked rail, walkbar, or open bottom sheet dismisses Refine and Legend before ending a walk or collapsing the sheet', async () => {
+  // Docked layout: focus in header, docked rail, or walkbar.
+  const wide = await mount(doc(), { width: 1440 });
+  try {
+    wide.app.walk.start('all');
+    assert.equal(wide.app.walk.active, true);
+    const refine = $(wide, '.mlv-workflow__refine');
+    const composer = $(wide, '.mlv-workflow__composer');
+
+    refine.click();
+    assert.equal(composer.hidden, false);
+    const moreBtn = $(wide, '.mlv-btn--more');
+    moreBtn.focus();
+    keydown(wide, moreBtn, 'Escape');
+    assert.equal(composer.hidden, true, 'Escape from header closes Refine');
+    assert.equal(wide.app.walk.active, true, 'walk stays active after closing Refine from header');
+
+    refine.click();
+    const tab = $(wide, '.mlv-rail__tab[aria-selected="true"]');
+    tab.focus();
+    keydown(wide, tab, 'Escape');
+    assert.equal(composer.hidden, true, 'Escape from docked rail closes Refine');
+    assert.equal(wide.app.walk.active, true, 'walk stays active after closing Refine from rail');
+
+    wide.app.setLegend(true);
+    wide.app.walkBar.focus();
+    keydown(wide, wide.document.activeElement, 'Escape');
+    assert.equal(wide.app.legendOpen, false, 'Escape from walkbar closes Legend first');
+    assert.equal(wide.app.walk.active, true, 'walk stays active when Legend closes');
+  } finally {
+    wide.app.destroy();
+  }
+
+  // Narrow layout with bottom sheet: focus in walkbar or open bottom sheet.
+  const narrow = await mount(doc(), { width: 541 });
+  try {
+    narrow.app.walk.start('all');
+    assert.equal(narrow.app.walk.active, true);
+    const rail = $(narrow, '.mlv-rail');
+    assert.equal(rail.getAttribute('data-expanded'), 'true');
+    const refine = $(narrow, '.mlv-workflow__refine');
+    const composer = $(narrow, '.mlv-workflow__composer');
+
+    refine.click();
+    narrow.app.walkBar.focus();
+    keydown(narrow, narrow.document.activeElement, 'Escape');
+    assert.equal(composer.hidden, true, 'Escape in walkbar closes Refine');
+    assert.equal(narrow.app.walk.active, true, 'walk stays active');
+    assert.equal(rail.getAttribute('data-expanded'), 'true', 'sheet stays open');
+
+    refine.click();
+    const tab = $(narrow, '.mlv-rail__tab[aria-selected="true"]');
+    tab.focus();
+    keydown(narrow, tab, 'Escape');
+    assert.equal(composer.hidden, true, 'Escape in open bottom sheet closes Refine');
+    assert.equal(narrow.app.walk.active, true, 'walk stays active');
+    assert.equal(rail.getAttribute('data-expanded'), 'true', 'sheet stays open');
+
+    narrow.app.setLegend(true);
+    tab.focus();
+    keydown(narrow, tab, 'Escape');
+    assert.equal(narrow.app.legendOpen, false, 'Escape in open bottom sheet closes Legend');
+    assert.equal(narrow.app.walk.active, true, 'walk stays active');
+    assert.equal(rail.getAttribute('data-expanded'), 'true', 'sheet stays open');
+
+    // Clicking the walkbar Exit button directly still exits the walk immediately.
+    $(narrow, '.mlv-walkbar__exit').click();
+    assert.equal(narrow.app.walk.active, false);
+  } finally {
+    narrow.app.destroy();
+  }
+});
+
 /* ── An off severity toggle keeps its count readable ──────────────────────────────── */
 
 test('a severity toggle that is off is struck through and dashed, never faded', async () => {

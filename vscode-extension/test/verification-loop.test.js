@@ -428,3 +428,36 @@ test('a workspace folder change validates every open panel again', async () => {
   await h.waitFor(() => calls === 2 && (h.lastBanner(panel).codes || []).length === 0, 'the panel did not validate again');
   assert.equal(h.workflows(panel).length, 1, 'an unchanged revision is not re-posted');
 });
+
+test('root hint ignores symlinked parent directories resolving outside the workspace without reading', async (t) => {
+  const os = require('node:os');
+  const ws = await fs.promises.realpath(fs.mkdtempSync(path.join(os.tmpdir(), 'mlview-hint-ws-')));
+  const outside = await fs.promises.realpath(fs.mkdtempSync(path.join(os.tmpdir(), 'mlview-hint-out-')));
+  t.after(() => {
+    fs.rmSync(ws, { recursive: true, force: true });
+    fs.rmSync(outside, { recursive: true, force: true });
+  });
+  fs.writeFileSync(path.join(outside, 'source.py'), 'fit()\n');
+  const linkSub = path.join(ws, 'linksub');
+  try {
+    fs.symlinkSync(outside, linkSub, 'junction');
+  } catch {
+    t.skip('symlinks are unavailable here');
+    return;
+  }
+  let reads = 0;
+  const hint = await api.findRootHint({
+    tracked: ['source.py'],
+    published: { 'source.py': h.sha256('fit()\n') },
+    stale: [{ rel: 'source.py', reason: 'missing' }],
+    artifact: path.join(linkSub, 'run.mlview.json'),
+    root: ws,
+    limit: 1024,
+    readBytes: async () => {
+      reads++;
+      return Buffer.from('fit()\n');
+    }
+  });
+  assert.equal(hint, undefined);
+  assert.equal(reads, 0, 'outside symlink target must never be read for root hints');
+});

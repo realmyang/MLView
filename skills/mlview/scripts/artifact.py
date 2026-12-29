@@ -70,6 +70,10 @@ MAX_DUPLICATE_MEMBERS = 20
 # quadratic in the file size.
 FIND_BUDGET = 200_000
 FIND_TOTAL_BUDGET = 5_000_000
+# Whitespace and substring mismatch hints inspect at most HINT_CHAR_BUDGET cited characters per
+# record and HINT_TOTAL_CHAR_BUDGET per validation so wide-range mismatches stay linear.
+HINT_CHAR_BUDGET = 64_000
+HINT_TOTAL_CHAR_BUDGET = 2_000_000
 LINES_RE = re.compile(r"(\d+)(?:-(\d+))?", re.ASCII)
 
 _UMASK: int | None = None
@@ -84,6 +88,15 @@ def _identity(path: Path) -> tuple[int, int] | None:
     """(device, inode) of an existing file; None when unknown (some file systems report inode 0)."""
     try:
         info = path.stat()
+    except OSError:
+        return None
+    return (info.st_dev, info.st_ino) if info.st_ino else None
+
+
+def _fd_identity(fd: int) -> tuple[int, int] | None:
+    """(device, inode) of an open descriptor; None when unavailable or inode is 0."""
+    try:
+        info = os.fstat(fd)
     except OSError:
         return None
     return (info.st_dev, info.st_ino) if info.st_ino else None
@@ -198,13 +211,37 @@ def _path_syntax(value: Any) -> tuple[str, str] | None:
     return None
 
 
+def _is_link(path: Path) -> bool:
+    """True for a symbolic link or a Windows NTFS directory junction."""
+    try:
+        if path.is_symlink():
+            return True
+        if hasattr(path, "is_junction") and path.is_junction():
+            return True
+        if os.name == "nt":
+            st = os.lstat(path)
+            tag = getattr(st, "st_reparse_tag", 0)
+            return tag != 0 and tag in (
+                getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C),
+                getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003),
+            )
+    except OSError:
+        return False
+    return False
+
+
+def _join_relative(root: Path, rel: str) -> Path:
+    """Join a validated POSIX relative path as a single string so Windows keeps inner drive segments intact."""
+    return root / rel
+
+
 def _relative(value: Any, root: Path, problems: Problems, path: str) -> tuple[str, Path] | None:
     syntax = _path_syntax(value)
     if syntax is not None:
         problems.add(syntax[0], path, syntax[1])
         return None
     pure = PurePosixPath(value)
-    candidate = root.joinpath(*pure.parts)
+    candidate = _join_relative(root, pure.as_posix())
     try:
         resolved = candidate.resolve(strict=True)
         resolved.relative_to(root)
@@ -217,25 +254,22 @@ def _relative(value: Any, root: Path, problems: Problems, path: str) -> tuple[st
     return pure.as_posix(), resolved
 
 
-def _read_source(path: Path, problems: Problems, at: str) -> tuple[bytes, str] | None:
-    """Read a cited source: raw bytes for the fingerprint, decoded text without a leading BOM."""
+def _read_source(path: Path) -> tuple[str | None, str | None, str | None]:
+    """Read a cited source once: SHA-256 hex digest and decoded text without a leading BOM, or an error code."""
     try:
         if path.stat().st_size > MAX_SOURCE:
-            problems.add("source_too_large", at, f"cited source exceeds {MAX_SOURCE} bytes")
-            return None
+            return None, None, "source_too_large"
         with path.open("rb") as stream:
             raw = stream.read(MAX_SOURCE + 1)
     except OSError:
-        problems.add("source_read", at, "could not read cited source")
-        return None
+        return None, None, "source_read"
     if len(raw) > MAX_SOURCE:
-        problems.add("source_too_large", at, f"cited source exceeds {MAX_SOURCE} bytes")
-        return None
+        return None, None, "source_too_large"
     try:
-        return raw, _strip_bom(raw.decode("utf-8"))
+        text = _strip_bom(raw.decode("utf-8"))
     except UnicodeDecodeError:
-        problems.add("source_encoding", at, "cited source must be UTF-8")
-        return None
+        return None, None, "source_encoding"
+    return hashlib.sha256(raw).hexdigest(), text, None
 
 
 def _lines(text: str) -> list[str]:
@@ -264,12 +298,17 @@ def _parse_notebook(text: str) -> Any:
 
 
 def _cited_text(cited: Any, cell: Any, has_cell: bool, root: Path, problems: Problems, file_at: str, cell_at: str,
-                owned: set[tuple[int, int]] | frozenset, cache: dict[str, tuple[bytes, str, str]], notebooks: dict[str, Any],
-                hashes: dict[str, str] | None = None) -> tuple[str, str, bool] | None:
-    """The text a citation addresses, as (rel, text, is_notebook), or None after reporting why not.
+                owned: set[tuple[int, int]] | frozenset,
+                cache: dict[Any, tuple[str | None, str | None, str | None]],
+                notebooks: dict[Any, Any],
+                hashes: dict[str, str] | None = None) -> tuple[str, Any, str, bool] | None:
+    """The text a citation addresses, as (rel, file_key, text, is_notebook), or None after reporting why not.
 
     validate and excerpt share it, so both apply the same workspace confinement, the same refusal
     of MLView's own files, the same size and UTF-8 rules and the same notebook-cell addressing.
+    Caches are keyed by canonical file identity so symlink or case aliases read, decode, hash, and
+    parse each underlying file at most once (including read/decode failures), while every cited
+    lexical relative path still records its digest in ``hashes``.
     A ``cell`` on a file that is not a notebook is reported (unexpected_cell) and the file's own
     text is still returned, so the quote is checked in the same round."""
     if isinstance(cited, str) and is_owned_path(cited):
@@ -282,24 +321,29 @@ def _cited_text(cited: Any, cell: Any, has_cell: bool, root: Path, problems: Pro
     if _owned_target(source_path, root, owned):
         problems.add("excluded_evidence", file_at, EXCLUDED_EVIDENCE_MESSAGE)
         return None
-    content = cache.get(rel)
+    file_key: Any = _identity(source_path) or source_path
+    content = cache.get(file_key)
     if content is None:
-        read = _read_source(source_path, problems, file_at)
-        if read is None:
-            return None
-        raw, text = read
-        content = (raw, text, hashlib.sha256(raw).hexdigest())
-        cache[rel] = content
-    _raw, text, digest = content
+        content = _read_source(source_path)
+        cache[file_key] = content
+    digest, text, err = content
+    if err is not None or text is None or digest is None:
+        if err == "source_too_large":
+            problems.add("source_too_large", file_at, f"cited source exceeds {MAX_SOURCE} bytes")
+        elif err == "source_encoding":
+            problems.add("source_encoding", file_at, "cited source must be UTF-8")
+        else:
+            problems.add("source_read", file_at, "could not read cited source")
+        return None
     if hashes is not None:
         hashes[rel] = digest
     if source_path.suffix.lower() == ".ipynb":
         if not _is_int(cell) or cell < 0:
             problems.add("notebook_cell", cell_at, "notebook evidence requires a zero-based cell index")
             return None
-        if rel not in notebooks:
-            notebooks[rel] = _read_notebook(text)
-        notebook, unreadable = notebooks[rel]
+        if file_key not in notebooks:
+            notebooks[file_key] = _read_notebook(text)
+        notebook, unreadable = notebooks[file_key]
         if notebook is None:
             problems.add("notebook_cell", cell_at, unreadable)
             return None
@@ -312,10 +356,10 @@ def _cited_text(cited: Any, cell: Any, has_cell: bool, root: Path, problems: Pro
         except (ValueError, KeyError, IndexError, TypeError):
             problems.add("notebook_cell", cell_at, "cell does not identify valid notebook source")
             return None
-        return rel, text, True
+        return rel, file_key, text, True
     if has_cell:
         problems.add("unexpected_cell", cell_at, "cell is only valid for .ipynb evidence")
-    return rel, text, False
+    return rel, file_key, text, False
 
 
 def _span(first: int, last: int) -> str:
@@ -373,13 +417,14 @@ def _find_quote(lines: list[str], quote_lines: list[str], positions: dict[str, l
     return None if found is None else (found + 1, found + count)
 
 
-def _quote_mismatch(ev: dict[str, Any], rel: str, cell: Any, lines: list[str], line: int, end: int, expected: str,
-                    positions: Any, spent: list[int]) -> tuple[str, dict[str, Any]]:
+def _quote_mismatch(ev: dict[str, Any], rel: str, cell: Any, lines: list[str], line: int, end: int,
+                    positions: Any, spent: list[int], hint_spent: list[int] | None = None) -> tuple[str, dict[str, Any]]:
     """The message and structured fields of a quote_mismatch: which record and range, the first
     differing line and column with both sides shown, the line counts, and where the quoted text
     occurs when it occurs exactly once elsewhere in the same file or cell."""
     quote = ev.get("quote")
-    details: dict[str, Any] = {"file": rel, "line": line, "endLine": end, "citedLines": end - line + 1}
+    cited_count = end - line + 1
+    details: dict[str, Any] = {"file": rel, "line": line, "endLine": end, "citedLines": cited_count}
     if isinstance(ev.get("id"), str):
         details["id"] = ev["id"][:200]
     if cell is not None:
@@ -390,13 +435,17 @@ def _quote_mismatch(ev: dict[str, Any], rel: str, cell: Any, lines: list[str], l
     if not isinstance(quote, str):
         return f"{head} The quote must be a string.", details
     # Line 1 accepts a quote with or without a leading byte-order mark, so neither side keeps one here.
-    q, e = (_strip_bom(quote), _strip_bom(expected)) if line == 1 else (quote, expected)
-    quote_lines, cited_lines = q.split("\n"), e.split("\n")
+    q = _strip_bom(quote) if line == 1 else quote
+    quote_lines = q.split("\n")
     details["quoteLines"] = len(quote_lines)
-    shared = min(len(quote_lines), len(cited_lines))
-    k = next((i for i in range(shared) if quote_lines[i] != cited_lines[i]), shared)
+
+    def cited_line(i: int) -> str:
+        return _strip_bom(lines[0]) if line == 1 and i == 0 else lines[line - 1 + i]
+
+    shared = min(len(quote_lines), cited_count)
+    k = next((i for i in range(shared) if quote_lines[i] != cited_line(i)), shared)
     ours = quote_lines[k] if k < len(quote_lines) else None
-    theirs = cited_lines[k] if k < len(cited_lines) else None
+    theirs = cited_line(k) if k < cited_count else None
     column = 0
     if ours is not None and theirs is not None:
         column = next((i for i, (a, b) in enumerate(zip(ours, theirs)) if a != b), min(len(ours), len(theirs)))
@@ -406,8 +455,7 @@ def _quote_mismatch(ev: dict[str, Any], rel: str, cell: Any, lines: list[str], l
                                   "cited": None if theirs is None else theirs[start:start + QUOTE_WINDOW]}
     details["difference"] = difference
     # Every position where the two sides differ, counting lines only one side has.
-    differing = sum(1 for i in range(max(len(quote_lines), len(cited_lines)))
-                    if i >= shared or quote_lines[i] != cited_lines[i])
+    differing = sum(1 for i in range(shared) if quote_lines[i] != cited_line(i)) + abs(len(quote_lines) - cited_count)
     details["differingLines"] = differing
     parts = [head]
     found = _find_quote(lines, quote.split("\n"), positions(), spent) if quote else None
@@ -420,18 +468,33 @@ def _quote_mismatch(ev: dict[str, Any], rel: str, cell: Any, lines: list[str], l
     window = f" (both shown from column {start + 1})" if start else ""
     parts.append(f"First difference at line {k + 1} of the quote (source line {line + k}), column {column + 1}: "
                  f"the quote has {ours_shown} where the cited lines have {theirs_shown}{window}.")
-    if q == e + "\n":
+    if len(quote_lines) == cited_count + 1 and quote_lines[-1] == "" and k == cited_count:
         parts.append("The quote ends with a line break: cited lines are joined with LF and have none after the last line.")
-    elif e == q + "\n":
+    elif cited_count == len(quote_lines) + 1 and cited_line(cited_count - 1) == "" and k == len(quote_lines):
         parts.append("The cited range ends on an empty line that the quote leaves out; end the range one line earlier.")
     elif "\r" in q:
         parts.append("The quote contains a carriage return; the source is compared with CRLF and CR read as LF, so quote with LF only.")
-    elif q.split() == e.split():
-        parts.append("Only whitespace differs (indentation, tabs, or spaces at the end of a line).")
-    elif q and q in e:
-        parts.append("The quote is only part of the cited lines; quote complete lines exactly, or narrow the range to the lines you quote.")
-    if len(quote_lines) != len(cited_lines):
-        parts.append(f"The quote has {len(quote_lines)} lines; the cited range has {len(cited_lines)}.")
+    else:
+        if hint_spent is None:
+            hint_spent = [0]
+        cap = min(HINT_CHAR_BUDGET, HINT_TOTAL_CHAR_BUDGET - hint_spent[0])
+        cited_chars = cited_count - 1 if cited_count > 1 else 0
+        within_budget = cited_chars <= cap
+        if within_budget:
+            for i in range(cited_count):
+                cited_chars += len(cited_line(i))
+                if cited_chars > cap:
+                    within_budget = False
+                    break
+        if within_budget:
+            hint_spent[0] += cited_chars
+            e = "\n".join(cited_line(i) for i in range(cited_count))
+            if q.split() == e.split():
+                parts.append("Only whitespace differs (indentation, tabs, or spaces at the end of a line).")
+            elif q and q in e:
+                parts.append("The quote is only part of the cited lines; quote complete lines exactly, or narrow the range to the lines you quote.")
+    if len(quote_lines) != cited_count:
+        parts.append(f"The quote has {len(quote_lines)} lines; the cited range has {cited_count}.")
     # With foundAt the whole fix is the range; otherwise say that patching the first line is not enough.
     if differing > 1 and "foundAt" not in details:
         parts.append(f"In all, {differing} lines of the quote differ from the cited lines, not only this one: "
@@ -439,15 +502,16 @@ def _quote_mismatch(ev: dict[str, Any], rel: str, cell: Any, lines: list[str], l
     return " ".join(parts), details
 
 
-def _validate_evidence(doc: dict[str, Any], root: Path, problems: Problems, owned: set[tuple[int, int]] = frozenset()) -> dict[str, str]:
+def _validate_evidence(doc: dict[str, Any], root: Path, problems: Problems, owned: set[tuple[int, int]] = frozenset(), raw_hashes: dict[Any, tuple[str | None, str | None]] | None = None) -> dict[str, str]:
     hashes: dict[str, str] = {}
-    cache: dict[str, tuple[bytes, str, str]] = {}
-    notebooks: dict[str, Any] = {}
-    sources: dict[tuple[str, Any], list[str]] = {}
-    indexes: dict[tuple[str, Any], dict[str, list[int]]] = {}
+    cache: dict[Any, tuple[str | None, str | None, str | None]] = {}
+    notebooks: dict[Any, Any] = {}
+    sources: dict[tuple[Any, Any], list[str]] = {}
+    indexes: dict[tuple[Any, Any], dict[str, list[int]]] = {}
     spent = [0]  # foundAt comparisons so far in this validation
+    hint_spent = [0]  # cited characters scanned for prose mismatch hints in this validation
 
-    def positions(key: tuple[str, Any]):
+    def positions(key: tuple[Any, Any]):
         def build() -> dict[str, list[int]]:
             if key not in indexes:
                 index: dict[str, list[int]] = {}
@@ -464,8 +528,8 @@ def _validate_evidence(doc: dict[str, Any], root: Path, problems: Problems, owne
         located = _cited_text(ev.get("file"), ev.get("cell"), "cell" in ev, root, problems, f"{at}.file", f"{at}.cell", owned, cache, notebooks, hashes)
         if located is None:
             continue
-        rel, text, notebook = located
-        key = (rel, ev.get("cell") if notebook else None)
+        rel, file_key, text, notebook = located
+        key = (file_key, ev.get("cell") if notebook else None)
         if key not in sources:
             sources[key] = _lines(text)
         lines = sources[key]
@@ -473,22 +537,38 @@ def _validate_evidence(doc: dict[str, Any], root: Path, problems: Problems, owne
         if not _is_int(line) or not _is_int(end) or line < 1 or end < line or end > len(lines):
             problems.add("range", at, _range_message(len(lines)), maxLine=len(lines))
             continue
-        expected = "\n".join(lines[line - 1:end])
         quote = ev.get("quote")
-        # A leading byte-order mark is not part of line 1: accept a line-1
-        # quote with or without it, and compare every other quote exactly.
-        matches = _strip_bom(quote) == _strip_bom(expected) if line == 1 and isinstance(quote, str) else quote == expected
+        cited_count = end - line + 1
+        matches = False
+        if isinstance(quote, str):
+            # A leading byte-order mark is not part of line 1: accept a line-1
+            # quote with or without it, and compare every other quote line-by-line.
+            q_check = _strip_bom(quote) if line == 1 else quote
+            quote_lines = q_check.split("\n")
+            if len(quote_lines) == cited_count:
+                first_cited = _strip_bom(lines[0]) if line == 1 else lines[line - 1]
+                matches = quote_lines[0] == first_cited and all(
+                    quote_lines[i] == lines[line - 1 + i] for i in range(1, cited_count)
+                )
         if not matches:
-            message, details = _quote_mismatch(ev, rel, key[1], lines, line, end, expected, positions(key), spent)
+            message, details = _quote_mismatch(ev, rel, key[1], lines, line, end, positions(key), spent, hint_spent)
             problems.add("quote_mismatch", f"{at}.quote", message, **details)
+    if raw_hashes is not None:
+        for file_key, (digest, _text, err) in cache.items():
+            if err is None and digest is not None:
+                raw_hashes[file_key] = (digest, None)
+            elif err in {"source_too_large", "source_read"}:
+                raw_hashes[file_key] = (None, err)
     return dict(sorted(hashes.items()))
 
 
-def _validate_inspected(doc: dict[str, Any], root: Path, hashes: dict[str, str], problems: Problems, warnings: list[dict[str, str]], owned: set[tuple[int, int]] = frozenset()) -> dict[str, str]:
+def _validate_inspected(doc: dict[str, Any], root: Path, hashes: dict[str, str], problems: Problems, warnings: list[dict[str, str]], owned: set[tuple[int, int]] = frozenset(), raw_hashes: dict[Any, tuple[str | None, str | None]] | None = None) -> dict[str, str]:
     coverage = doc.get("coverage")
     files = coverage.get("inspectedFiles", []) if isinstance(coverage, dict) else []
     evidence = doc.get("evidence")
     cited = {ev["file"] for ev in evidence if isinstance(ev, dict) and isinstance(ev.get("file"), str)} if isinstance(evidence, list) else set()
+    if raw_hashes is None:
+        raw_hashes = {}
     seen: set[str] = set()
     for index, value in enumerate(files if isinstance(files, list) else []):
         at = f"coverage.inspectedFiles[{index}]"
@@ -508,20 +588,31 @@ def _validate_inspected(doc: dict[str, Any], root: Path, hashes: dict[str, str],
         if _owned_target(path, root, owned):
             _warn(warnings, "excluded_inspected", at, EXCLUDED_INSPECTED_MESSAGE)
             continue
-        # Inspected-only context may be binary or non-UTF-8: fingerprint raw bytes.
-        try:
-            if path.stat().st_size > MAX_SOURCE:
-                raw = None
-            else:
-                with path.open("rb") as stream:
-                    raw = stream.read(MAX_SOURCE + 1)
-        except OSError:
+        file_key: Any = _identity(path) or path
+        cached = raw_hashes.get(file_key)
+        if cached is None:
+            # Inspected-only context may be binary or non-UTF-8: fingerprint raw bytes once per underlying file.
+            try:
+                if path.stat().st_size > MAX_SOURCE:
+                    cached = (None, "source_too_large")
+                else:
+                    with path.open("rb") as stream:
+                        raw = stream.read(MAX_SOURCE + 1)
+                    if len(raw) > MAX_SOURCE:
+                        cached = (None, "source_too_large")
+                    else:
+                        cached = (hashlib.sha256(raw).hexdigest(), None)
+            except OSError:
+                cached = (None, "source_read")
+            raw_hashes[file_key] = cached
+        digest, err = cached
+        if err == "source_read":
             problems.add("source_read", at, "could not read inspected file")
             continue
-        if raw is None or len(raw) > MAX_SOURCE:
+        if err == "source_too_large" or digest is None:
             _warn(warnings, "not_fingerprinted", at, f"file is larger than {MAX_SOURCE} bytes; listed without a freshness fingerprint")
             continue
-        hashes[rel] = hashlib.sha256(raw).hexdigest()
+        hashes[rel] = digest
     return dict(sorted(hashes.items()))
 
 
@@ -878,8 +969,9 @@ def validate(doc: Any, workspace: Path, *, warnings: list[dict[str, str]] | None
     if not isinstance(doc, dict): return p.items, {}
     _references(doc, p)
     if len(_tracked(doc)) > MAX_TRACKED: p.add("limit", "coverage.inspectedFiles", TRACKED_LIMIT_MESSAGE)
-    hashes = _validate_evidence(doc, workspace, p, owned) if isinstance(doc.get("evidence"), list) else {}
-    hashes = _validate_inspected(doc, workspace, hashes, p, notes, owned)
+    raw_hashes: dict[Any, tuple[str | None, str | None]] = {}
+    hashes = _validate_evidence(doc, workspace, p, owned, raw_hashes) if isinstance(doc.get("evidence"), list) else {}
+    hashes = _validate_inspected(doc, workspace, hashes, p, notes, owned, raw_hashes)
     verification = doc.get("verification")
     if isinstance(verification, dict):
         supplied = verification.get("files")
@@ -1011,7 +1103,10 @@ def _read_input(path: Path, problems: Problems, label: str, relative: bool = Fal
     except IsADirectoryError:
         problems.add("draft_path", label, f"{label} must identify a regular file")
     except OSError:
-        problems.add("draft_io", label, f"could not read the {label} file")
+        if os.name == "nt" and path.is_dir():
+            problems.add("draft_path", label, f"{label} must identify a regular file")
+        else:
+            problems.add("draft_io", label, f"could not read the {label} file")
     return None
 
 
@@ -1054,26 +1149,79 @@ def _parse_input(raw: bytes, problems: Problems, label: str, at: str, *, last_wi
 
 def _input_path(value: str, root: Path, problems: Problems) -> Path | None:
     """Locate a validate/publish draft: absolute as given, relative to --workspace otherwise."""
-    path = Path(value) if value else None
-    if path is not None and path.is_absolute():
-        return path
-    if not value or "\\" in value or DRIVE_RE.match(value):
+    if not value or "\0" in value:
         problems.add("draft_path", "draft", "must be an absolute path or a slash-separated path relative to --workspace")
         return None
-    return root.joinpath(*PurePosixPath(value).parts)
+    path = Path(value)
+    if path.is_absolute():
+        return path
+    if "\\" in value or DRIVE_RE.match(value) or value.startswith("/"):
+        problems.add("draft_path", "draft", "must be an absolute path or a slash-separated path relative to --workspace")
+        return None
+    return _join_relative(root, value)
+
+
+def _has_link_inside_root(path: Path, root: Path) -> bool:
+    """True when path or any ancestor strictly inside root is a symbolic link or junction."""
+    try:
+        resolved_root = root.resolve(strict=True)
+    except OSError:
+        return True
+    cur = path
+    while True:
+        if cur == root or cur == resolved_root:
+            return False
+        try:
+            resolved_cur = cur.resolve(strict=True)
+        except OSError:
+            return True
+        if resolved_cur == resolved_root:
+            # Allow an external alias for the workspace root itself, but reject a link inside root pointing to root.
+            if not _is_link(cur):
+                return False
+            try:
+                cur.parent.resolve(strict=True).relative_to(resolved_root)
+                return True
+            except (OSError, ValueError):
+                return False
+        if _is_link(cur):
+            return True
+        parent = cur.parent
+        if parent == cur:
+            return True
+        cur = parent
+
+
+def _draft_lexical_path(value: str, root: Path) -> Path | None:
+    if not value or "\0" in value:
+        return None
+    path = Path(value)
+    if not path.is_absolute():
+        if "\\" in value or DRIVE_RE.match(value) or value.startswith("/"):
+            return None
+        return _join_relative(root, value)
+    return path
 
 
 def _draft_path(value: str, root: Path, problems: Problems, label: str = "draft") -> Path | None:
     """Resolve an existing draft that is safe to replace inside the workspace."""
-    if not value:
+    path = _draft_lexical_path(value, root)
+    if path is None:
         problems.add("draft_path", label, "must be a slash-separated path inside the workspace")
         return None
-    path = Path(value)
-    if not path.is_absolute():
-        if "\\" in value or DRIVE_RE.match(value):
-            problems.add("draft_path", label, "must be a slash-separated path inside the workspace")
+    if not Path(value).is_absolute():
+        parts = PurePosixPath(value).parts
+        if ".." in parts:
+            problems.add("draft_path", label, "must identify an existing file inside the workspace")
             return None
-        path = root.joinpath(*PurePosixPath(value).parts)
+        prefix: list[str] = []
+        for part in parts:
+            if part in ("", "."):
+                continue
+            prefix.append(part)
+            if _is_link(_join_relative(root, "/".join(prefix))):
+                problems.add("draft_path", label, "must identify a regular non-symlink file inside the workspace")
+                return None
     try:
         resolved = path.resolve(strict=True)
     except (FileNotFoundError, NotADirectoryError):
@@ -1087,7 +1235,7 @@ def _draft_path(value: str, root: Path, problems: Problems, label: str = "draft"
     except ValueError:
         problems.add("draft_path", label, "must identify an existing file inside the workspace")
         return None
-    if not resolved.is_file() or path.is_symlink():
+    if not resolved.is_file() or _is_link(path) or _has_link_inside_root(path, root):
         problems.add("draft_path", label, "must identify a regular non-symlink file inside the workspace")
         return None
     return resolved
@@ -1112,7 +1260,47 @@ def _match_mode(temp_name: str, target: Path) -> None:
     os.chmod(temp_name, mode)
 
 
-def _upsert_draft(draft: Path, collection: str, record: Any, root: Path) -> int:
+def _safe_draft_target(draft: Path, root: Path, lexical_draft: Path | None = None) -> bool:
+    """True when draft and its ancestors inside root remain non-symlinked and inside root."""
+    check = lexical_draft if lexical_draft is not None else draft
+    if _is_link(draft) or _has_link_inside_root(check, root):
+        return False
+    try:
+        resolved_root = root.resolve(strict=True)
+        draft.parent.resolve(strict=True).relative_to(resolved_root)
+        draft.resolve(strict=True).relative_to(resolved_root)
+    except (OSError, ValueError, RuntimeError):
+        return False
+    return True
+
+
+def _safe_unlink(path: Path, expected_id: tuple[int, int] | None, root: Path, *, lexical_parent: Path | None = None) -> None:
+    """Unlink a temporary or lock file only while it remains non-symlinked inside root with its created identity."""
+    check_parent = lexical_parent if lexical_parent is not None else path.parent
+    try:
+        resolved_root = root.resolve(strict=True)
+        path.parent.resolve(strict=True).relative_to(resolved_root)
+    except (OSError, ValueError, RuntimeError):
+        return
+    if _has_link_inside_root(check_parent, resolved_root) or _is_link(path):
+        return
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return
+    if not stat.S_ISREG(info.st_mode):
+        return
+    if expected_id is not None and (info.st_dev, info.st_ino) != expected_id:
+        return
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
+def _upsert_draft(draft: Path, collection: str, record: Any, root: Path, *, lexical_draft: Path | None = None) -> int:
+    if not _safe_draft_target(draft, root, lexical_draft):
+        print(json.dumps({"ok": False, "errors": [{"code": "draft_path", "path": "draft", "message": "must identify a regular non-symlink file inside the workspace"}]})); return 1
     p = Problems()
     snapshot = _read_input(draft, p, "draft")
     doc = _parse_input(snapshot, p, "draft", "$") if snapshot is not None else _INVALID
@@ -1178,6 +1366,8 @@ def _upsert_draft(draft: Path, collection: str, record: Any, root: Path) -> int:
     if len(serialized) > MAX_DOCUMENT:
         print(json.dumps({"ok": False, "errors": [{"code": "document_too_large", "path": "$", "message": f"edited draft exceeds {MAX_DOCUMENT} bytes"}]})); return 1
     fd, temp_name = tempfile.mkstemp(prefix=".mlview-draft-", suffix=".tmp", dir=draft.parent)
+    temp_path = Path(temp_name)
+    temp_id = _fd_identity(fd)
     try:
         with os.fdopen(fd, "wb") as stream:
             stream.write(serialized); stream.flush(); os.fsync(stream.fileno())
@@ -1185,13 +1375,12 @@ def _upsert_draft(draft: Path, collection: str, record: Any, root: Path) -> int:
         except (OSError, ValueError): unchanged = False
         if not unchanged:
             print(json.dumps({"ok": False, "errors": [{"code": "draft_conflict", "path": "draft", "message": "draft changed during the edit"}]})); return 1
+        if not _safe_draft_target(draft, root, lexical_draft):
+            print(json.dumps({"ok": False, "errors": [{"code": "draft_path", "path": "draft", "message": "must identify a regular non-symlink file inside the workspace"}]})); return 1
         _match_mode(temp_name, draft)
         os.replace(temp_name, draft)
     finally:
-        try:
-            if os.path.exists(temp_name): os.unlink(temp_name)
-        except OSError:
-            pass
+        _safe_unlink(temp_path, temp_id, root, lexical_parent=lexical_draft.parent if lexical_draft is not None else draft.parent)
     result: dict[str, Any] = {"ok": True, "errors": [], "draft": draft.relative_to(root).as_posix(), "collection": collection, "records": applied}
     if not isinstance(record, list):
         result.update(applied[0])
@@ -1241,6 +1430,8 @@ def _publish_locked(doc: dict[str, Any], hashes: dict[str, str], root: Path, out
     if len(serialized) > MAX_DOCUMENT:
         print(json.dumps({"ok": False, "errors": [{"code": "document_too_large", "path": "$", "message": f"published artifact would be {len(serialized)} bytes; the limit is {MAX_DOCUMENT}"}]})); return 1
     fd, temp_name = tempfile.mkstemp(prefix=".mlview-", suffix=".tmp", dir=output.parent)
+    temp_path = Path(temp_name)
+    temp_id = _fd_identity(fd)
     try:
         with os.fdopen(fd, "wb") as stream:
             stream.write(serialized); stream.flush(); os.fsync(stream.fileno())
@@ -1258,13 +1449,16 @@ def _publish_locked(doc: dict[str, Any], hashes: dict[str, str], root: Path, out
                 print(json.dumps({"ok": False, "errors": [{"code": "revision_conflict", "path": "revision.parent", "message": "published revision changed during publication"}]})); return 1
         elif output.exists():
             print(json.dumps({"ok": False, "errors": [{"code": "revision_conflict", "path": "revision.parent", "message": "published revision appeared during publication"}]})); return 1
+        try:
+            if _unsafe_output_path(PurePosixPath(output_name), root):
+                print(json.dumps({"ok": False, "errors": [{"code": "output_path", "path": "--output", "message": "must stay within the workspace and must not traverse or overwrite a symbolic link"}]})); return 1
+            output.parent.resolve(strict=True).relative_to(root)
+        except (OSError, ValueError, RuntimeError):
+            print(json.dumps({"ok": False, "errors": [{"code": "output_path", "path": "--output", "message": "must stay within the workspace and must not traverse or overwrite a symbolic link"}]})); return 1
         _match_mode(temp_name, output)
         os.replace(temp_name, output)
     finally:
-        try:
-            if os.path.exists(temp_name): os.unlink(temp_name)
-        except OSError:
-            pass
+        _safe_unlink(temp_path, temp_id, root)
     result: dict[str, Any] = {"ok": True, "errors": [], "output": output_name, "revision": doc["revision"]["id"]}
     if warnings: result["warnings"] = warnings
     print(json.dumps(result, sort_keys=True)); return 0
@@ -1285,18 +1479,15 @@ def _output_problem(value: str) -> str | None:
 
 
 def _unsafe_output_path(output_arg: PurePosixPath, root: Path) -> bool:
-    """True when any component of output_arg under root is a symbolic link or escapes root."""
-    lexical = root
-    for part in output_arg.parts:
-        lexical = lexical / part
-        try:
-            if lexical.is_symlink():
-                return True
-        except OSError:
+    """True when any component of output_arg under root is a symbolic link, junction, or escapes root."""
+    parts = output_arg.parts
+    for index in range(len(parts)):
+        lexical = _join_relative(root, "/".join(parts[:index + 1]))
+        if _is_link(lexical):
             return True
-    output = root.joinpath(*output_arg.parts)
+    output = _join_relative(root, output_arg.as_posix())
     try:
-        if output.is_symlink():
+        if _is_link(output):
             return True
         output.parent.resolve(strict=False).relative_to(root)
         output.resolve(strict=False).relative_to(root)
@@ -1331,7 +1522,7 @@ def _excerpt(value: str, lines_arg: str | None, cell: int | None, evidence_id: s
                 problem["message"] += "; pass the path relative to --workspace, as evidence[].file records it"
     if located is None or p.items or match is None:
         print(json.dumps({"ok": False, "errors": p.items}, sort_keys=True)); return 1
-    rel, text, notebook = located
+    rel, _file_key, text, notebook = located
     lines = _lines(text)
     start = int(match.group(1)); end = int(match.group(2)) if match.group(2) is not None else start
     if start < 1 or end < start or end > len(lines):
@@ -1400,15 +1591,16 @@ def _main(argv: list[str] | None) -> int:
             print(json.dumps({"ok": False, "errors": [{"code": "draft_locked", "path": "draft", "message": "another editor is active or a stale lock must be removed manually"}]})); return 1
         except OSError:
             print(json.dumps({"ok": False, "errors": [{"code": "draft_io", "path": "draft", "message": "could not create the draft lock"}]})); return 1
+        lock_id = _fd_identity(lock_fd)
+        lexical_draft = _draft_lexical_path(args.draft, root)
         try:
             try:
                 os.close(lock_fd)
-                return _upsert_draft(draft_path, args.collection, record, root)
+                return _upsert_draft(draft_path, args.collection, record, root, lexical_draft=lexical_draft)
             except OSError:
                 print(json.dumps({"ok": False, "errors": [{"code": "draft_io", "path": "draft", "message": "could not preserve the edited draft"}]})); return 1
         finally:
-            try: lock.unlink()
-            except OSError: pass
+            _safe_unlink(lock, lock_id, root, lexical_parent=lexical_draft.parent if lexical_draft is not None else draft_path.parent)
     p = Problems()
     draft = _input_path(args.draft, root, p)
     raw_draft = _read_input(draft, p, "draft", relative=not Path(args.draft).is_absolute()) if draft is not None else None
@@ -1422,7 +1614,7 @@ def _main(argv: list[str] | None) -> int:
     if args.command == "publish" and _output_problem(args.output) is None:
         candidate_output = PurePosixPath(args.output)
         if not _unsafe_output_path(candidate_output, root):
-            owned_files.append(root.joinpath(*candidate_output.parts))
+            owned_files.append(_join_relative(root, candidate_output.as_posix()))
     warnings: list[dict[str, str]] = []
     errors, hashes = validate(doc, root, warnings=warnings, owned_files=owned_files)
     errors = p.items + errors
@@ -1436,13 +1628,15 @@ def _main(argv: list[str] | None) -> int:
     if problem is not None:
         print(json.dumps({"ok": False, "errors": [{"code": "output_path", "path": "--output", "message": problem}]})); return 1
     output_arg = PurePosixPath(args.output)
-    output = root.joinpath(*output_arg.parts)
+    output = _join_relative(root, output_arg.as_posix())
     if _unsafe_output_path(output_arg, root):
         print(json.dumps({"ok": False, "errors": [{"code": "output_path", "path": "--output", "message": "must stay within the workspace and must not traverse or overwrite a symbolic link"}]})); return 1
     try:
         output.parent.mkdir(parents=True, exist_ok=True)
     except OSError:
         print(json.dumps({"ok": False, "errors": [{"code": "publication_io", "path": "--output", "message": "could not prepare the artifact output directory"}]})); return 1
+    if _unsafe_output_path(output_arg, root):
+        print(json.dumps({"ok": False, "errors": [{"code": "output_path", "path": "--output", "message": "must stay within the workspace and must not traverse or overwrite a symbolic link"}]})); return 1
     lock = output.with_name(output.name + ".lock")
     try:
         lock_fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
@@ -1450,15 +1644,17 @@ def _main(argv: list[str] | None) -> int:
         print(json.dumps({"ok": False, "errors": [{"code": "publish_locked", "path": output_arg.as_posix() + ".lock", "message": "another publisher is active or a stale lock must be removed manually"}]})); return 1
     except OSError:
         print(json.dumps({"ok": False, "errors": [{"code": "publication_io", "path": "--output", "message": "could not create the publication lock"}]})); return 1
+    lock_id = _fd_identity(lock_fd)
     try:
         try:
             os.close(lock_fd)
+            if _unsafe_output_path(output_arg, root):
+                print(json.dumps({"ok": False, "errors": [{"code": "output_path", "path": "--output", "message": "must stay within the workspace and must not traverse or overwrite a symbolic link"}]})); return 1
             return _publish_locked(doc, hashes, root, output, output_arg.as_posix(), warnings=warnings, owned_files=owned_files)
         except OSError:
             print(json.dumps({"ok": False, "errors": [{"code": "publication_io", "path": "--output", "message": "could not write the published artifact"}]})); return 1
     finally:
-        try: lock.unlink()
-        except OSError: pass
+        _safe_unlink(lock, lock_id, root)
 
 
 def main(argv: list[str] | None = None) -> int:

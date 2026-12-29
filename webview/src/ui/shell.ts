@@ -182,10 +182,10 @@ export function wireCanvasGestures(
     on(canvas, 'pointerdown', (ev: PointerEvent) => {
       // Only the primary button pans or pinches with a mouse; secondary clicks do not.
       if ((!ev.pointerType || ev.pointerType === 'mouse') && typeof ev.button === 'number' && ev.button !== 0) return;
-      // The phase overview covers the canvas and scrolls by itself; a press on it is
-      // never a pan or a pinch of the diagram hidden under it.
+      // The phase overview and legend scroll by themselves; a press on either is
+      // never a pan or a pinch of the diagram underneath.
       const over = ev.target as HTMLElement;
-      if (over && over.closest && over.closest('.mlv-overview')) return;
+      if (over && over.closest && over.closest('.mlv-overview, .mlv-legend')) return;
       // A fresh press starts clean, so a drag whose click never came cannot swallow this one's.
       if (!pinch.active()) dragged = false;
       // EVERY pointer joins the pinch, wherever it landed, so this stands above the

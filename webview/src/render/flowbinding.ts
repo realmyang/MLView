@@ -35,6 +35,8 @@ export interface FlowBindingHost {
   lockedNodeId(): string | null;
   /** The cable the pointer owns right now, or null — the cascade's last rung. */
   hoverEdgeId(): string | null;
+  /** The cable currently holding DOM focus, or null. */
+  focusedEdgeId?(): string | null;
   toast(text: string): void;
   /** A cable may be drawn in another colour now (`FlowHost.onChange`). */
   onFlowChange?(): void;
@@ -231,6 +233,14 @@ export class FlowBinding {
     const cable = this.host.hoverEdgeId();
     if (cable) {
       const route = this.routeById(cable);
+      if (route) {
+        this.controller.pulse(route);
+        return;
+      }
+    }
+    const focused = this.host.focusedEdgeId ? this.host.focusedEdgeId() : null;
+    if (focused) {
+      const route = this.routeById(focused);
       if (route) {
         this.controller.pulse(route);
         return;

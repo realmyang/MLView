@@ -198,6 +198,13 @@ export class Legend {
     this.root = el('aside', 'mlv-legend');
     this.root.setAttribute('data-legend', '1');
     this.root.setAttribute('aria-label', 'Diagram legend');
+    // Keep scrolling and button activation keys inside the legend instead of leaking to canvas handlers.
+    on(this.root, 'wheel', (ev: WheelEvent) => {
+      ev.stopPropagation();
+    });
+    on(this.root, 'keydown', (ev: KeyboardEvent) => {
+      if (ev.key === 'Enter' || ev.key === ' ') ev.stopPropagation();
+    });
 
     const head = add(this.root, el('div', 'mlv-legend__head'));
     add(head, el('h2', 'mlv-legend__title', 'Legend'));

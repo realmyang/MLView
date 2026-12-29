@@ -33,6 +33,7 @@ export interface EdgeWiring {
   openEdge(id: string, focusEditor: boolean): void;
   enterEdge(route: RoutedEdge): void;
   leaveEdge(route: RoutedEdge): void;
+  isHovered?(route: RoutedEdge): boolean;
   syncBundles(): void;
   pulse(route: RoutedEdge): void;
   stopFlow(): void;
@@ -138,7 +139,7 @@ export function wireEdgeEvents(g: SVGElement, route: RoutedEdge, port: EdgeWirin
     port.pulse(route);
   });
   on(element, 'blur', () => {
-    g.classList.remove('is-hover');
+    if (!port.isHovered || !port.isHovered(route)) g.classList.remove('is-hover');
     port.syncBundles();
     port.stopFlow();
   });

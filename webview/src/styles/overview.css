@@ -100,6 +100,7 @@
 }
 
 .mlv-phaseindex__row {
+  --mlv-focus: var(--mlv-focus-strong);
   display: flex;
   align-items: center;
   gap: var(--mlv-s3);
@@ -127,6 +128,7 @@
 
 /* In view: an accent rule and a faint accent wash, never colour alone (the name says "in view"). */
 .mlv-phaseindex__row[data-in-view="true"] {
+  --mlv-focus: var(--mlv-focus-strong);
   border-left-color: var(--mlv-accent);
   background: color-mix(in srgb, var(--mlv-accent) 12%, transparent);
 }
@@ -569,11 +571,17 @@
 }
 
 /* High contrast: no tints; the contrast border carries the shapes. */
+body.vscode-high-contrast .mlv-ovblock,
+body.vscode-high-contrast-light .mlv-ovblock,
+:root[data-theme="hc"] .mlv-ovblock,
 .mlv-root[data-theme="hc"] .mlv-ovblock {
   border-color: var(--vscode-contrastBorder, var(--mlv-border-strong));
   background: var(--mlv-surface);
 }
 
+body.vscode-high-contrast .mlv-phaseindex__row[data-in-view="true"],
+body.vscode-high-contrast-light .mlv-phaseindex__row[data-in-view="true"],
+:root[data-theme="hc"] .mlv-phaseindex__row[data-in-view="true"],
 .mlv-root[data-theme="hc"] .mlv-phaseindex__row[data-in-view="true"] {
   background: none;
   outline: 1px dashed var(--mlv-accent);

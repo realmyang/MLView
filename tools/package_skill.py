@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import os
+import stat
 from pathlib import Path, PurePath, PurePosixPath
 from zipfile import ZIP_STORED, ZipFile, ZipInfo
 
@@ -34,21 +36,55 @@ def portable(relative: str | PurePath) -> bool:
     return True
 
 
+def is_link(path: Path) -> bool:
+    """True for a symbolic link or a Windows NTFS directory junction."""
+    try:
+        if path.is_symlink():
+            return True
+        if hasattr(path, "is_junction") and path.is_junction():
+            return True
+        if os.name == "nt":
+            st = os.lstat(path)
+            tag = getattr(st, "st_reparse_tag", 0)
+            return tag != 0 and tag in (
+                getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C),
+                getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003),
+            )
+    except OSError:
+        return False
+    return False
+
+
 def canonical_files(source: Path | None = None) -> dict[str, bytes]:
     """Return the exact portable skill payload, keyed by POSIX relative path."""
     source = source or ROOT / "skills/mlview"
     payload: dict[str, bytes] = {}
-    for path in sorted(source.rglob("*")):
-        relative = path.relative_to(source)
-        if not portable(relative):
-            continue
-        # Following a repository symlink here could silently package arbitrary
-        # bytes from outside the canonical skill directory.
-        if path.is_symlink():
-            raise ValueError(f"canonical skill must not contain symlinks: {relative.as_posix()}")
-        if path.is_file():
-            payload[relative.as_posix()] = path.read_bytes()
-    return payload
+    for folder, folders, names in os.walk(source):
+        folder_path = Path(folder)
+        folders.sort()
+        kept: list[str] = []
+        for name in folders:
+            child = folder_path / name
+            relative = child.relative_to(source)
+            if not portable(relative):
+                continue
+            # Reject portable directory symlinks and junctions before descending.
+            if is_link(child):
+                raise ValueError(f"canonical skill must not contain symlinks: {relative.as_posix()}")
+            kept.append(name)
+        folders[:] = kept
+        for name in sorted(names):
+            child = folder_path / name
+            relative = child.relative_to(source)
+            if not portable(relative):
+                continue
+            # Following a repository symlink or junction here could silently package
+            # arbitrary bytes from outside the canonical skill directory.
+            if is_link(child):
+                raise ValueError(f"canonical skill must not contain symlinks: {relative.as_posix()}")
+            if child.is_file():
+                payload[relative.as_posix()] = child.read_bytes()
+    return dict(sorted(payload.items()))
 
 
 def bundle_identity(payload: dict[str, bytes]) -> dict:

@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from unittest import mock
 
 HELPER = Path(__file__).parents[1] / "scripts" / "artifact.py"
@@ -1077,6 +1077,297 @@ class ArtifactTests(unittest.TestCase):
             code = artifact._upsert_draft(draft, "nodes", replacement, self.root)
         self.assertEqual(1, code)
         self.assertEqual("checkpoint_invalid", json.loads(stdout.getvalue())["errors"][0]["code"])
+
+    def test_join_relative_preserves_embedded_windows_drive_segments(self):
+        for root in (PureWindowsPath("C:/Users/me/workspace"), PureWindowsPath("//server/share/workspace")):
+            for rel in ("a/C:../train.py", "sub/C:train.py", "sub/D:train.py"):
+                with self.subTest(root=str(root), rel=rel):
+                    joined = artifact._join_relative(root, rel)
+                    self.assertEqual(root.parts + tuple(rel.split("/")), joined.parts)
+
+    @unittest.skipUnless(os.name == "nt", "Windows drive-segment resolution check is Windows-only")
+    def test_windows_embedded_drive_segments_do_not_bypass_paths(self):
+        (self.root / "a").mkdir()
+        (self.root / "sub").mkdir()
+        (self.root / "sub/train.py").write_text("def train():\n    pass\n", encoding="utf-8")
+        for rel in ("a/C:../train.py", "sub/C:train.py"):
+            with self.subTest(rel=rel):
+                errors = self.validate(document(file=rel))
+                self.assertIn("path_outside_workspace", {e["code"] for e in errors})
+                code, response = self.run_main("excerpt", rel, "--lines", "1", "--workspace", str(self.root))
+                self.assertEqual(1, code)
+                self.assertFalse(response["ok"])
+        result = self.run_cli("publish", document(), output="a/C:../workflow.mlview.json")
+        self.assertEqual(1, result.returncode)
+        self.assertFalse((self.root / "workflow.mlview.json").exists())
+
+    def test_unsafe_output_path_detects_ntfs_junction_and_reparse_tags(self):
+        out_dir = self.root / "linked"
+        out_dir.mkdir()
+        mount_stat = mock.Mock(st_reparse_tag=0xA0000003)
+        cloud_stat = mock.Mock(st_reparse_tag=0x9000001A)
+        with mock.patch.object(artifact.os, "name", "nt"), \
+             mock.patch.object(artifact.os, "lstat", return_value=mount_stat):
+            self.assertTrue(artifact._is_link(out_dir))
+        with mock.patch.object(artifact.os, "name", "nt"), \
+             mock.patch.object(artifact.os, "lstat", return_value=cloud_stat):
+            self.assertFalse(artifact._is_link(out_dir))
+        with mock.patch.object(artifact, "_is_link", side_effect=lambda p: p == out_dir):
+            self.assertTrue(artifact._unsafe_output_path(PurePosixPath("linked/workflow.mlview.json"), self.root))
+
+    @unittest.skipUnless(os.name == "nt", "NTFS directory junctions are Windows-only")
+    def test_publish_rejects_windows_junction_output_ancestor(self):
+        with tempfile.TemporaryDirectory() as outside:
+            junction = self.root / "linked"
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(junction), outside], check=True, capture_output=True)
+            try:
+                result = self.run_cli("publish", document(), output="linked/workflow.mlview.json")
+                self.assertEqual(1, result.returncode)
+                self.assertEqual("output_path", json.loads(result.stdout)["errors"][0]["code"])
+                self.assertEqual([], list(Path(outside).iterdir()))
+            finally:
+                os.rmdir(junction)
+
+    def test_input_and_draft_paths_reject_nul_and_nonabsolute_leading_slash(self):
+        for bad in ("draft\0.json", "/draft\0.json"):
+            p = artifact.Problems()
+            self.assertIsNone(artifact._input_path(bad, self.root, p))
+            self.assertEqual(["draft_path"], [item["code"] for item in p.items])
+            p2 = artifact.Problems()
+            self.assertIsNone(artifact._draft_path(bad, self.root, p2))
+            self.assertEqual(["draft_path"], [item["code"] for item in p2.items])
+        code, response = self.run_main("validate", "draft\0.json", "--workspace", str(self.root))
+        self.assertEqual(1, code)
+        self.assertEqual(["draft_path"], [item["code"] for item in response["errors"]])
+
+        with mock.patch.object(artifact, "Path", PureWindowsPath):
+            p = artifact.Problems()
+            self.assertIsNone(artifact._input_path("/draft.json", PureWindowsPath("C:/ws"), p))
+            self.assertEqual(["draft_path"], [item["code"] for item in p.items])
+            p2 = artifact.Problems()
+            self.assertIsNone(artifact._draft_path("/draft.json", PureWindowsPath("C:/ws"), p2))
+            self.assertEqual(["draft_path"], [item["code"] for item in p2.items])
+
+    def test_publish_rechecks_output_safety_before_replace(self):
+        draft = self.write_draft(document())
+        calls = 0
+        real_unsafe = artifact._unsafe_output_path
+        def turn_unsafe_late(output_arg, root):
+            nonlocal calls
+            calls += 1
+            # Pass initial checks; simulate a link swapped in before os.replace.
+            if calls >= 4:
+                return True
+            return real_unsafe(output_arg, root)
+        with mock.patch.object(artifact, "_unsafe_output_path", side_effect=turn_unsafe_late):
+            code, response = self.run_main("publish", str(draft), "--workspace", str(self.root))
+        self.assertEqual(1, code)
+        self.assertEqual("output_path", response["errors"][0]["code"])
+        self.assertFalse((self.root / "workflow.mlview.json").exists())
+
+    def test_validate_caches_read_failures_and_deduplicates_aliases_by_identity(self):
+        # 1. Repeated citations to a non-UTF-8 file read the file once while reporting each record.
+        bad = self.root / "bad.py"
+        bad.write_bytes(b"\xff\xfe\x00invalid-utf8")
+        doc_bad = document()
+        doc_bad["evidence"] = [
+            {"id": f"eb-{i}", "file": "bad.py", "line": 1, "endLine": 1, "quote": "x"}
+            for i in range(25)
+        ]
+        doc_bad["nodes"][0]["evidence"] = [f"eb-{i}" for i in range(25)]
+        doc_bad["coverage"]["inspectedFiles"] = []
+        read_calls = 0
+        real_read = artifact._read_source
+        def counting_read(path):
+            nonlocal read_calls
+            read_calls += 1
+            return real_read(path)
+        with mock.patch.object(artifact, "_read_source", side_effect=counting_read):
+            errors, _hashes = artifact.validate(doc_bad, self.root)
+        self.assertEqual(1, read_calls)
+        self.assertEqual(25, sum(1 for e in errors if e["code"] == "source_encoding"))
+
+        # 2. Symlink aliases to the same source file read, decode, and hash once while preserving all lexical keys.
+        alias_dir = self.root / "aliases"
+        alias_dir.mkdir()
+        target = self.root / "train.py"
+        aliases = ["train.py"]
+        for i in range(4):
+            link = alias_dir / f"alias_{i}.py"
+            try:
+                link.symlink_to(target)
+            except OSError as exc:
+                self.skipTest(f"symlink creation unavailable: {exc}")
+            aliases.append(f"aliases/alias_{i}.py")
+        doc_alias = document()
+        doc_alias["evidence"] = [
+            {"id": f"ea-{i}", "file": rel, "line": 1, "endLine": 1, "quote": "def train():"}
+            for i, rel in enumerate(aliases)
+        ]
+        doc_alias["nodes"][0]["evidence"] = [f"ea-{i}" for i in range(len(aliases))]
+        doc_alias["coverage"]["inspectedFiles"] = []
+        read_calls = 0
+        with mock.patch.object(artifact, "_read_source", side_effect=counting_read):
+            errors, hashes = artifact.validate(doc_alias, self.root)
+        self.assertEqual([], errors)
+        self.assertEqual(1, read_calls)
+        self.assertEqual(sorted(aliases), sorted(hashes.keys()))
+        self.assertEqual(1, len(set(hashes.values())))
+
+    def test_upsert_rejects_symlinked_ancestor_and_rechecks_before_replace(self):
+        real_dir = self.root / "real_drafts"
+        real_dir.mkdir()
+        draft = real_dir / "plan.draft.json"
+        draft.write_text(json.dumps(document()), encoding="utf-8")
+        link_dir = self.root / "linked_drafts"
+        try:
+            link_dir.symlink_to(real_dir, target_is_directory=True)
+        except OSError as exc:
+            self.skipTest(f"symlink creation unavailable: {exc}")
+        record_file = self.root / "rec.json"
+        record_file.write_text(json.dumps({
+            "id": "n", "label": "Updated", "phase": "p", "basis": "observed", "evidence": ["ev"],
+        }), encoding="utf-8")
+
+        code, response = self.run_main(
+            "upsert", "linked_drafts/plan.draft.json",
+            "--workspace", str(self.root), "--collection", "nodes", "--record", str(record_file),
+        )
+        self.assertEqual(1, code)
+        self.assertEqual("draft_path", response["errors"][0]["code"])
+
+        # Simulate the draft becoming unsafe right before os.replace after passing initial checks.
+        calls = 0
+        real_safe = artifact._safe_draft_target
+        def turn_unsafe_late(target_draft, root, lexical_draft=None):
+            nonlocal calls
+            calls += 1
+            if calls >= 2:
+                return False
+            return real_safe(target_draft, root, lexical_draft)
+        with mock.patch.object(artifact, "_safe_draft_target", side_effect=turn_unsafe_late):
+            code, response = self.run_main(
+                "upsert", "real_drafts/plan.draft.json",
+                "--workspace", str(self.root), "--collection", "nodes", "--record", str(record_file),
+            )
+        self.assertEqual(1, code)
+        self.assertEqual("draft_path", response["errors"][0]["code"])
+        self.assertEqual("Train", json.loads(draft.read_text(encoding="utf-8"))["nodes"][0]["label"])
+
+    def test_validate_inspected_deduplicates_aliases_and_hashes_binary_files_once(self):
+        alias_dir = self.root / "inspected_aliases"
+        alias_dir.mkdir()
+        raw_bin = self.root / "weights.bin"
+        raw_bin.write_bytes(b"\xff\xfe\x00\x01binary-payload")
+        expected_bin_hash = hashlib.sha256(raw_bin.read_bytes()).hexdigest()
+        expected_train_hash = hashlib.sha256((self.root / "train.py").read_bytes()).hexdigest()
+
+        inspected = ["weights.bin"]
+        for i in range(4):
+            bin_link = alias_dir / f"bin_{i}.bin"
+            train_link = alias_dir / f"train_{i}.py"
+            try:
+                bin_link.symlink_to(raw_bin)
+                train_link.symlink_to(self.root / "train.py")
+            except OSError as exc:
+                self.skipTest(f"symlink creation unavailable: {exc}")
+            inspected.append(f"inspected_aliases/bin_{i}.bin")
+            inspected.append(f"inspected_aliases/train_{i}.py")
+
+        doc = document()
+        doc["coverage"]["inspectedFiles"] = inspected
+
+        opened: list[Path] = []
+        real_open = Path.open
+        def tracking_open(path_self, *args, **kwargs):
+            if args and "b" in args[0] or "b" in kwargs.get("mode", ""):
+                opened.append(path_self.resolve())
+            return real_open(path_self, *args, **kwargs)
+
+        with mock.patch.object(Path, "open", tracking_open):
+            errors, hashes = artifact.validate(doc, self.root)
+
+        self.assertEqual([], errors)
+        # train.py is read once in evidence and reused across all inspected aliases; weights.bin is read once.
+        self.assertEqual(1, opened.count((self.root / "train.py").resolve()))
+        self.assertEqual(1, opened.count(raw_bin.resolve()))
+        self.assertEqual(expected_train_hash, hashes["train.py"])
+        for i in range(4):
+            self.assertEqual(expected_train_hash, hashes[f"inspected_aliases/train_{i}.py"])
+            self.assertEqual(expected_bin_hash, hashes[f"inspected_aliases/bin_{i}.bin"])
+        self.assertEqual(expected_bin_hash, hashes["weights.bin"])
+
+        # A non-UTF-8 file that failed evidence decoding still fingerprints raw bytes when listed in inspectedFiles.
+        doc_mixed = document()
+        doc_mixed["evidence"].append({"id": "ev-bin", "file": "weights.bin", "line": 1, "endLine": 1, "quote": "x"})
+        doc_mixed["nodes"][0]["evidence"].append("ev-bin")
+        doc_mixed["coverage"]["inspectedFiles"] = ["inspected_aliases/bin_0.bin"]
+        errors_mixed, hashes_mixed = artifact.validate(doc_mixed, self.root)
+        self.assertTrue(any(e["code"] == "source_encoding" for e in errors_mixed))
+        self.assertEqual(expected_bin_hash, hashes_mixed["inspected_aliases/bin_0.bin"])
+
+    def test_safe_unlink_refuses_replaced_file_or_symlink_and_unlinks_original(self):
+        # 1. Original file with matching descriptor identity is removed cleanly.
+        orig = self.root / ".mlview-cleanup.lock"
+        fd = os.open(orig, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        orig_id = artifact._fd_identity(fd)
+        os.close(fd)
+        self.assertIsNotNone(orig_id)
+        artifact._safe_unlink(orig, orig_id, self.root)
+        self.assertFalse(orig.exists())
+
+        # 2. If the path is replaced with a different file (new inode), _safe_unlink leaves it intact.
+        lock = self.root / ".mlview-replaced.lock"
+        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        lock_id = artifact._fd_identity(fd)
+        os.close(fd)
+        other = self.root / ".mlview-other.tmp"
+        other.write_text("keep", encoding="utf-8")
+        os.replace(other, lock)
+        artifact._safe_unlink(lock, lock_id, self.root)
+        self.assertTrue(lock.exists())
+        self.assertEqual("keep", lock.read_text(encoding="utf-8"))
+
+        # 3. If the path is replaced with a symlink, _safe_unlink refuses to unlink it.
+        sym = self.root / ".mlview-symlink.lock"
+        target = self.root / "train.py"
+        try:
+            sym.symlink_to(target)
+        except OSError as exc:
+            self.skipTest(f"symlink creation unavailable: {exc}")
+        artifact._safe_unlink(sym, lock_id, self.root)
+        self.assertTrue(sym.is_symlink())
+        self.assertTrue(target.exists())
+
+    def test_read_input_reports_draft_path_for_windows_directory_permission_error(self):
+        subdir = self.root / "dir_draft"
+        subdir.mkdir()
+        regular = self.root / "file_draft.json"
+        regular.write_text("{}", encoding="utf-8")
+
+        p_dir = artifact.Problems()
+        with mock.patch.object(artifact.os, "name", "nt"), mock.patch.object(artifact, "_read_bounded", side_effect=PermissionError("Access is denied")):
+            self.assertIsNone(artifact._read_input(subdir, p_dir, "draft"))
+        self.assertEqual([{"code": "draft_path", "path": "draft", "message": "draft must identify a regular file"}], p_dir.items)
+
+        p_file = artifact.Problems()
+        with mock.patch.object(artifact.os, "name", "nt"), mock.patch.object(artifact, "_read_bounded", side_effect=PermissionError("Access is denied")):
+            self.assertIsNone(artifact._read_input(regular, p_file, "draft"))
+        self.assertEqual([{"code": "draft_io", "path": "draft", "message": "could not read the draft file"}], p_file.items)
+
+    def test_draft_path_scans_relative_ancestors_via_join_relative_under_root(self):
+        seen: list[Path] = []
+        real_is_link = artifact._is_link
+        def record_link(candidate: Path) -> bool:
+            seen.append(candidate)
+            return real_is_link(candidate)
+        p = artifact.Problems()
+        with mock.patch.object(artifact, "_is_link", side_effect=record_link):
+            artifact._draft_path("sub/C:/plan.draft.json", self.root, p)
+        self.assertEqual(
+            [self.root / "sub", self.root / "sub/C:", self.root / "sub/C:/plan.draft.json"],
+            seen[:3],
+        )
 
 
 if __name__ == "__main__": unittest.main()

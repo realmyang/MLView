@@ -36,8 +36,8 @@ import { Legend } from './ui/legend.js';
 import { ShortcutSheet } from './ui/shortcuts.js';
 import { ThemeController } from './ui/theme.js';
 import { SearchController } from './ui/searchcontroller.js';
-import { closeComposer, composerOpen, decorateWorkflow, normalizeWorkflow, sanitizeComposer } from './workflow.js';
-import { FreshnessState } from './freshness.js';
+import { activeComposer, closeComposer, composerOpen, decorateWorkflow, normalizeWorkflow, sanitizeComposer } from './workflow.js';
+import { FreshnessState, sanitizeStaleFiles } from './freshness.js';
 import { HostNotice } from './ui/hostnotice.js';
 import { DoubleClickOpener } from './ui/doubleclick.js';
 import { buildAppUi } from './app/build.js';
@@ -220,8 +220,8 @@ export class App implements MLViewApp {
    */
   private pending = new Map<string, (result: ActionResult) => void>();
   private requestSerial = 0;
-  private disposers: (() => void)[] = [];
-  private destroyed = false;
+  disposers: (() => void)[] = [];
+  destroyed = false;
   /** Stops putting the keyboard back on a revealed claim (`holdRevealFocus`). */
   private releaseRevealFocus: (() => void) | null = null;
 
@@ -285,14 +285,16 @@ export class App implements MLViewApp {
       ev.preventDefault();
       this.focusSearch();
     }));
-    // Escape always ends the review walk, wherever the focus is in the viewer (the
-    // header, a docked rail), not only on the canvas, whose cascade ends it first. A surface that
-    // used the Escape itself (a menu, the shortcut sheet, the Refine… popover, the search box)
-    // marks it handled first, and a modal surface keeps it. Marked handled here, so the panel's
-    // bootstrap keeps VS Code from also acting on it.
+    // Escape dismisses open overlays in cascade order before ending the review walk, wherever the
+    // focus is in the viewer (header, docked rail, or status bar). A control that handled Escape
+    // itself marks the event prevented first. Marked handled here so VS Code does not also act on it.
     this.disposers.push(on(root, 'keydown', (ev: KeyboardEvent) => {
-      if (ev.key !== 'Escape' || ev.defaultPrevented || !this.walk.active) return;
-      if (this.modalOpen(ev.target)) return;
+      if (ev.key !== 'Escape' || ev.defaultPrevented) return;
+      if (this.dismissOverlay()) {
+        ev.preventDefault();
+        return;
+      }
+      if (!this.walk.active) return;
       if (!this.walk.stop()) return;
       ev.preventDefault();
     }));
@@ -321,6 +323,7 @@ export class App implements MLViewApp {
     } else if (this.walkBar && this.walkBar.shown && this.walkBar.stacked !== this.walkStacked()) this.renderWalkBar();
     this.view.setPanelWidth(this.rootWidth());
     this.autoRail();
+    if (this.railMode === 'docked') this.rail.setDockedWidth(this.railWidth, this.dockedWidthMax());
     // The sheet's Selection pane changes between one and two columns at 620 px.
     if (this.paneColumns !== this.selectionColumns()) renderRail(this);
   }
@@ -345,6 +348,8 @@ export class App implements MLViewApp {
    * (`HEADER_BREAKPOINTS.wide`) the field is folded behind the icon, so it is opened first.
    */
   focusSearch(): void {
+    if (this.chrome && this.chrome.more.open) this.chrome.more.setOpen(false);
+    closeComposer(this, false);
     this.chrome.setSearchOpen(true);
     this.search.focus();
   }
@@ -374,6 +379,12 @@ export class App implements MLViewApp {
     this.announce(opts.at === 'limitations' ? 'About: the coverage limitations.' : 'About this revision shown.');
   }
 
+  /** The active modal container (`ShortcutSheet` or `Refine…`), or null when none is open. */
+  activeModal(): HTMLElement | null {
+    if (this.sheet && this.sheet.open) return this.sheet.panel;
+    return activeComposer(this);
+  }
+
   /**
    * A modal surface is open, or `target` is inside one: the `?` shortcut sheet or the Refine…
    * popover (both keep Tab inside themselves). Viewer-wide keys leave the focus where it is then.
@@ -395,6 +406,29 @@ export class App implements MLViewApp {
   }
 
   /**
+   * Dismiss the topmost open overlay in cascade order before ending the review walk or collapsing
+   * the bottom sheet. Returns true when an overlay closed.
+   */
+  dismissOverlay(): boolean {
+    if (this.sheet && this.sheet.open) {
+      this.toggleShortcuts(false);
+      return true;
+    }
+    if (this.closeHeaderPanels()) return true;
+    if (this.search.closeResults()) return true;
+    if (this.view.closePhasePopover()) return true;
+    if (this.legendOpen) {
+      this.setLegend(false);
+      return true;
+    }
+    if (this.view.closeOverview(true)) {
+      renderChrome(this);
+      return true;
+    }
+    return false;
+  }
+
+  /**
    * Replace the current model-authored revision without remounting the UI.
    *
    * The same revision id keeps the reader's viewport (a refresh or a re-post
@@ -402,7 +436,7 @@ export class App implements MLViewApp {
    * viewport. On the first document of a remounted viewer, a viewport saved
    * for this same revision is restored instead of fitting.
    */
-  setWorkflow(document: WorkflowDocument, preserve?: Partial<ViewState>, comparison?: { previous?: WorkflowDocument; replaced?: string }): void {
+  setWorkflow(document: WorkflowDocument, preserve?: Partial<ViewState>, comparison?: { previous?: WorkflowDocument; replaced?: string; stale?: StaleFile[] }): void {
     const revisionChanged = this.workflowRevision !== document.revision.id;
     // The comparison goes with the document it came with. Before the graph is
     // set, so the cards, the rail and the walk all read it.
@@ -410,6 +444,14 @@ export class App implements MLViewApp {
     this.revisionChanges = checked.previous ? revisionDiff(checked.previous, document) : null;
     this.revisionReplaced = !checked.previous && checked.replaced ? checked.replaced : null;
     this.view.setRevisionChanges(this.revisionChanges);
+    // Seed initial stale state carried on the workflow frame before mounting and resuming a
+    // Changed-files review walk, so remounts do not downgrade the walk filter to All claims.
+    const previousStale = this.freshness.list();
+    let staleChanged = false;
+    if (comparison && Array.isArray(comparison.stale)) {
+      staleChanged = this.freshness.set(sanitizeStaleFiles(comparison.stale));
+      this.view.setStale(this.freshness.list());
+    }
     let next = preserve;
     let framedZoom: number | null = null;
     if (!preserve || !preserve.viewport) {
@@ -460,7 +502,7 @@ export class App implements MLViewApp {
     // canvas that is actually left.
     this.view.afterChromeChange();
     // Another revision ends the walk and starts it fresh; a remount brings it back.
-    this.walk.onDocument(revisionChanged);
+    this.walk.onDocument(revisionChanged, staleChanged ? previousStale : undefined);
     this.syncNoticeReview();
   }
 
@@ -470,6 +512,7 @@ export class App implements MLViewApp {
    * first.
    */
   postRequest(message: RequestFrame, onResult: (result: ActionResult) => void): string {
+    if (this.destroyed) return '';
     this.requestSerial += 1;
     let tail = '';
     for (let i = 0; i < 4; i++) tail += Math.floor(Math.random() * 36).toString(36);
@@ -486,7 +529,7 @@ export class App implements MLViewApp {
 
   /** The host's answer to a request. An unknown or forgotten id is ignored. */
   onActionResult(result: ActionResult): void {
-    if (!result || typeof result.requestId !== 'string') return;
+    if (this.destroyed || !result || typeof result.requestId !== 'string') return;
     const handler = this.pending.get(result.requestId);
     if (!handler) return;
     this.pending.delete(result.requestId);
@@ -609,9 +652,15 @@ export class App implements MLViewApp {
    * A connection whose two cards cannot both be shown keeps its source card in view; its lit line
    * ends in a cap where it runs out of sight, and the walk bar names the far card (`app/far.ts`).
    */
+  /** Close an open phase overview before framing, zooming, selecting, or walking the diagram. */
+  dismissOverviewForDiagramAction(): void {
+    if (this.view.closeOverview(false)) renderChrome(this);
+  }
+
   showWalkClaim(claim: Sel): void {
     const index = this.index;
     if (!index) return;
+    this.dismissOverviewForDiagramAction();
     // No hover card for what the step pans under a resting pointer.
     this.view.holdHover();
     this.far.beforeStep();
@@ -667,6 +716,7 @@ export class App implements MLViewApp {
       this.announce(text);
       return false;
     }
+    if (this.chrome && this.chrome.more.open) this.chrome.more.setOpen(false);
     if (this.sheet.open) {
       this.sheet.hide(null);
       this.syncOverlayPhaseIndex();
@@ -949,6 +999,8 @@ export class App implements MLViewApp {
   toggleShortcuts(next?: boolean): void {
     const show = typeof next === 'boolean' ? next : !this.sheet.open;
     if (show) {
+      closeComposer(this, false);
+      this.search.hideResults();
       this.sheet.show();
       this.syncOverlayPhaseIndex();
       return;
@@ -957,15 +1009,24 @@ export class App implements MLViewApp {
     this.syncOverlayPhaseIndex();
   }
 
+  /** Largest docked rail width allowed for the current panel width (280..560). */
+  dockedWidthMax(): number {
+    const panel = this.rootWidth();
+    const room = this.railMode === 'docked' && panel - RAIL_MIN_CANVAS_W >= 280 ? panel - RAIL_MIN_CANVAS_W : 560;
+    return Math.max(280, Math.min(560, Math.round(room)));
+  }
+
   setRailWidth(width: number): void {
     // Docked, the rail never leaves the canvas under RAIL_MIN_CANVAS_W; it would turn into the
     // sheet under the pointer that is dragging it. A panel too narrow to dock the rail at all (the
     // sheet, or before the first width rule) does not clamp the width it will dock at.
-    const panel = this.rootWidth();
-    const room = this.railMode === 'docked' && panel - RAIL_MIN_CANVAS_W >= 280 ? panel - RAIL_MIN_CANVAS_W : 560;
-    this.railWidth = Math.max(280, Math.min(560, room, Math.round(width)));
+    const max = this.dockedWidthMax();
+    this.railWidth = Math.max(280, Math.min(max, Math.round(width)));
     // The sheet spans the panel; the width waits for the rail to dock again.
-    if (this.railMode === 'docked') this.rail.root.style.width = this.railWidth + 'px';
+    if (this.railMode === 'docked') {
+      this.rail.root.style.width = this.railWidth + 'px';
+      this.rail.setDockedWidth(this.railWidth, max);
+    }
   }
 
   /**
@@ -991,6 +1052,7 @@ export class App implements MLViewApp {
   /* ── selection ─────────────────────────────────────────────────────── */
 
   select(sel: Sel, opts?: SelectOptions): void {
+    this.dismissOverviewForDiagramAction();
     if (sel.kind !== 'edge') this.edgeAnchor = null;
     // A selection replaces the phase a move to a phase left the arrow keys on.
     this.view.clearArrowLane();
@@ -1121,6 +1183,8 @@ export class App implements MLViewApp {
 
   clearFilters(): void {
     this.search.clear();
+    const doc = this.root.ownerDocument;
+    if (!doc || doc.activeElement !== this.chrome.searchInput) this.chrome.setSearchOpen(false);
     this.applyFilters(() => this.filters.reset());
   }
 
@@ -1137,7 +1201,9 @@ export class App implements MLViewApp {
 
   zoomToSelection(): void {
     const id = this.selectedNodeId();
-    if (id) this.view.zoomToNode(id);
+    if (!id) return;
+    this.dismissOverviewForDiagramAction();
+    this.view.zoomToNode(id);
   }
 
   announce(text: string): void {
@@ -1245,6 +1311,7 @@ export class App implements MLViewApp {
     }
     this.disposers = [];
     this.themes.destroy();
+    this.search.destroy();
     this.chrome.destroy();
     this.rail.destroy();
     this.walkBar.destroy();

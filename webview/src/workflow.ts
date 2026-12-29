@@ -1,7 +1,7 @@
 /** Adapter from the host-LLM contract to the renderer's private view model. */
 import { add, clear, el, on } from './dom.js';
 import { restoreFocus, trapTab } from './ui/focustrap.js';
-import { emptyCounts } from './markers.js';
+import { emptyCounts, normalizeSeverity } from './markers.js';
 import { normalizeEdgeKind } from './render/edges.js';
 import type { App } from './app.js';
 import type { ActionResult, ComposerState, Issue, Loc, MLGraph, RefineIntent, WorkflowDocument, WorkflowEvidence } from './types.js';
@@ -32,17 +32,23 @@ export const UNSPECIFIED_MODEL = 'unspecified model';
 /** Validate the discriminant and produce a complete internal graph view. */
 export function normalizeWorkflow(document: WorkflowDocument): MLGraph {
   if (!document || document.workflowVersion !== '1.0') throw new Error('MLView.mountWorkflow: workflowVersion must be 1.0');
-  const evidence = new Map((document.evidence || []).map((item) => [item.id, item]));
+  const rawEvidence = Array.isArray(document.evidence) ? document.evidence : [];
+  const rawFindings = Array.isArray(document.findings) ? document.findings : [];
+  const rawPhases = Array.isArray(document.phases) ? document.phases : [];
+  const rawNodes = Array.isArray(document.nodes) ? document.nodes : [];
+  const rawEdges = Array.isArray(document.edges) ? document.edges : [];
+  const evidence = new Map(rawEvidence.map((item) => [item.id, item]));
   const issueIds = new Map<string, string[]>();
   const edgeIssueIds = new Map<string, string[]>();
-  for (const finding of document.findings || []) for (const id of finding.nodeIds || []) {
+  for (const finding of rawFindings) for (const id of Array.isArray(finding.nodeIds) ? finding.nodeIds : []) {
     const list = issueIds.get(id) || []; list.push(finding.id); issueIds.set(id, list);
   }
-  for (const finding of document.findings || []) for (const id of finding.edgeIds || []) {
+  for (const finding of rawFindings) for (const id of Array.isArray(finding.edgeIds) ? finding.edgeIds : []) {
     const list = edgeIssueIds.get(id) || []; list.push(finding.id); edgeIssueIds.set(id, list);
   }
-  const phaseLabels = new Map((document.phases || []).map((phase) => [phase.id, phase.label]));
-  const nodes = (document.nodes || []).map((node) => {
+  const phaseLabels = new Map(rawPhases.map((phase) => [phase.id, phase.label]));
+  const nodes = rawNodes.map((node) => {
+    const nodeEvidence = Array.isArray(node.evidence) ? node.evidence : [];
     return {
       // What the Selection pane and the accessible name read.
       ...(typeof node.detail === 'string' && node.detail.trim() ? { detail: node.detail } : {}),
@@ -51,39 +57,46 @@ export function normalizeWorkflow(document: WorkflowDocument): MLGraph {
       // The card's second line is the authored detail, never the basis. The basis
       // is drawn only where it is not `observed` (render/nodes.ts), so the common
       // case carries no mark.
-      label: node.label, sublabel: node.detail || '', qualname: node.label, loc: evidenceLoc(evidence, node.evidence),
+      label: node.label, sublabel: node.detail || '', qualname: node.label, loc: evidenceLoc(evidence, nodeEvidence),
       // `unresolved` is an authored epistemic basis: the step may exist while
       // its behavior or connection remains uncertain, so it never reads as missing.
       parent: node.parent || null, basis: node.basis,
-      evidenceLocs: node.evidence.map((id) => evidenceLoc(evidence, [id])).filter((loc) => !!loc.file),
+      evidenceLocs: nodeEvidence.map((id) => evidenceLoc(evidence, [id])).filter((loc) => !!loc.file),
       issueIds: issueIds.get(node.id) || [],
     };
   });
-  const edges = (document.edges || []).map((edge) => ({
-    // Common synonyms are drawn as the styled kind they mean; any
-    // other authored word is kept as written and shown as written.
-    id: edge.id, kind: normalizeEdgeKind(edge.kind), source: edge.source, target: edge.target,
-    ...(edge.kind && normalizeEdgeKind(edge.kind) !== edge.kind.trim() ? { authoredKind: edge.kind } : {}),
-    // The label as authored. The basis is drawn by the stroke (render/edges.ts), not
-    // appended to the text.
-    label: edge.label,
-    loc: evidenceLoc(evidence, edge.evidence), basis: edge.basis,
-    evidenceLocs: edge.evidence.map((id) => evidenceLoc(evidence, [id])).filter((loc) => !!loc.file),
-    issueIds: edgeIssueIds.get(edge.id) || [],
-  }));
+  const edges = rawEdges.map((edge) => {
+    const edgeEvidence = Array.isArray(edge.evidence) ? edge.evidence : [];
+    return {
+      // Common synonyms are drawn as the styled kind they mean; any
+      // other authored word is kept as written and shown as written.
+      id: edge.id, kind: normalizeEdgeKind(edge.kind), source: edge.source, target: edge.target,
+      ...(edge.kind && normalizeEdgeKind(edge.kind) !== edge.kind.trim() ? { authoredKind: edge.kind } : {}),
+      // The label as authored. The basis is drawn by the stroke (render/edges.ts), not
+      // appended to the text.
+      label: edge.label,
+      loc: evidenceLoc(evidence, edgeEvidence), basis: edge.basis,
+      evidenceLocs: edgeEvidence.map((id) => evidenceLoc(evidence, [id])).filter((loc) => !!loc.file),
+      issueIds: edgeIssueIds.get(edge.id) || [],
+    };
+  });
   const nodeStageById = new Map<string, { stage: string; order: number }>();
   for (let i = 0; i < nodes.length; i++) {
     if (!nodeStageById.has(nodes[i].id)) nodeStageById.set(nodes[i].id, { stage: nodes[i].stage, order: i });
   }
-  const issues: Issue[] = (document.findings || []).map((finding, position) => {
-    const loc = evidenceLoc(evidence, finding.evidence);
-    const related = (finding.evidence || []).map((id) => ({ item: evidence.get(id), role: 'Supporting evidence' }))
-      .concat((finding.counterEvidence || []).map((id) => ({ item: evidence.get(id), role: 'Counter-evidence' })))
+  const issues: Issue[] = rawFindings.map((finding, position) => {
+    const findingEvidence = Array.isArray(finding.evidence) ? finding.evidence : [];
+    const counterEvidence = Array.isArray(finding.counterEvidence) ? finding.counterEvidence : [];
+    const findingNodeIds = Array.isArray(finding.nodeIds) ? finding.nodeIds : [];
+    const findingEdgeIds = Array.isArray(finding.edgeIds) ? finding.edgeIds : [];
+    const loc = evidenceLoc(evidence, findingEvidence);
+    const related = findingEvidence.map((id) => ({ item: evidence.get(id), role: 'Supporting evidence' }))
+      .concat(counterEvidence.map((id) => ({ item: evidence.get(id), role: 'Counter-evidence' })))
       .filter((x): x is { item: WorkflowEvidence; role: string } => !!x.item)
       .map(({ item, role }) => ({ ...evidenceLoc(evidence, [item.id]), role }));
     let stage = '';
     let bestOrder = Infinity;
-    for (const id of finding.nodeIds || []) {
+    for (const id of findingNodeIds) {
       const info = nodeStageById.get(id);
       if (info && info.order < bestOrder) {
         bestOrder = info.order;
@@ -91,9 +104,9 @@ export function normalizeWorkflow(document: WorkflowDocument): MLGraph {
       }
     }
     return {
-      id: finding.id, code: finding.id, short: findingLabel(position), severity: finding.severity, basis: finding.basis, title: finding.title,
+      id: finding.id, code: finding.id, short: findingLabel(position), severity: normalizeSeverity(finding.severity), basis: finding.basis, title: finding.title,
       message: finding.message, fixHint: finding.suggestion || '', loc, relatedLocs: related,
-      nodeIds: finding.nodeIds || [], edgeIds: finding.edgeIds || [], stage,
+      nodeIds: findingNodeIds, edgeIds: findingEdgeIds, stage,
     };
   });
   const nodesByStage = new Map<string, number>();
@@ -104,21 +117,27 @@ export function normalizeWorkflow(document: WorkflowDocument): MLGraph {
     counts[issue.severity as 'low' | 'medium' | 'high']++;
     issuesByStage.set(issue.stage, counts);
   }
-  const stages = (document.phases || []).map((phase, order) => {
+  const stages = rawPhases.map((phase, order) => {
     const counts = issuesByStage.get(phase.id) || emptyCounts();
     return { id: phase.id, label: phase.label, order, present: true, nodeCount: nodesByStage.get(phase.id) || 0,
       issueCounts: counts, maxSeverity: (['high','medium','low'] as const).find((s) => counts[s]) || null };
   });
+  const producer = document.producer && typeof document.producer === 'object' ? document.producer : { host: 'unknown', model: '' };
+  const request = document.request && typeof document.request === 'object' ? document.request : { entrypoints: [] as string[] };
+  const coverage = document.coverage && typeof document.coverage === 'object' ? document.coverage : { status: 'partial', inspectedFiles: [] as string[], limitations: [] as string[] };
+  const entrypoints = Array.isArray(request.entrypoints) ? request.entrypoints : [];
+  const inspectedFiles = Array.isArray(coverage.inspectedFiles) ? coverage.inspectedFiles : [];
+  const limitations = Array.isArray(coverage.limitations) ? coverage.limitations : [];
   return {
     schemaVersion: 'workflow-view/1',
-    generator: { name: document.producer.host, version: document.producer.model || UNSPECIFIED_MODEL, rendererSha: document.revision.id, generatedAt: document.verification?.publishedAt || '' },
-    workspace: { root: document.title, entrypoints: document.request.entrypoints || [], filesInspected: document.coverage.inspectedFiles.length },
+    generator: { name: producer.host || 'unknown', version: producer.model || UNSPECIFIED_MODEL, rendererSha: document.revision.id, generatedAt: document.verification?.publishedAt || '' },
+    workspace: { root: document.title, entrypoints, filesInspected: inspectedFiles.length },
     stages, nodes, edges, issues,
-    diagnostics: document.coverage.limitations.map((message) => ({ kind: 'workflow_limitation', message })),
+    diagnostics: limitations.map((message) => ({ kind: 'workflow_limitation', message })),
     stats: { nodes: nodes.length, edges: edges.length, issues: issues.reduce((c, i) => { c[i.severity as 'low'|'medium'|'high']++; return c; }, emptyCounts()), durationMs: 0 },
     // The coverage status and the count of listed limitations, which the empty Findings tab names
     // in place of a check result (`noFindingsRecordedState`); the status bar reads the document.
-    authoredCoverage: { status: document.coverage.status, limitations: document.coverage.limitations.length },
+    authoredCoverage: { status: coverage.status || 'partial', limitations: limitations.length },
   };
 }
 
@@ -214,18 +233,31 @@ export function onWorkflowStatus(app: App, codes: readonly string[] | undefined)
   app.saveSoon();
 }
 
+/** Per-App refinement submission serial so stale actionResult replies cannot race newer UI state. */
+const refineSerials = new WeakMap<App, number>();
+
+function bumpRefineSerial(app: App): number {
+  const next = (refineSerials.get(app) || 0) + 1;
+  refineSerials.set(app, next);
+  return next;
+}
+
 /**
  * The host's answer to a copied refinement prompt. The composer is
  * looked up again here because a same-revision refresh may have rebuilt it
- * while the host was working.
+ * while the host was working. Stale replies (from an earlier submission, a
+ * closed composer, or a superseded revision) are ignored.
  */
-function onRefineResult(app: App, result: ActionResult): void {
+function onRefineResult(app: App, result: ActionResult, serial: number): void {
+  if (serial !== refineSerials.get(app)) return;
   const composer = app.root.querySelector<HTMLFormElement>('.mlv-workflow__composer');
   const refine = app.root.querySelector<HTMLButtonElement>('.mlv-workflow__refine');
   const custom = app.root.querySelector<HTMLInputElement>('.mlv-workflow__custom');
   const status = app.root.querySelector<HTMLElement>('.mlv-workflow__status');
   if (!composer || !refine || !custom || !status) return;
+  if (composer.hidden || (app.sheet && app.sheet.open)) return;
   if (result.outcome === 'done') {
+    bumpRefineSerial(app);
     composer.hidden = true;
     refine.setAttribute('aria-expanded', 'false');
     custom.value = '';
@@ -287,6 +319,7 @@ export function decorateWorkflow(app: App, document: WorkflowDocument, restored?
   // A remounted viewer has no composer to capture: it restores the one saved
   // with its state for this same revision (a new revision id was never saved).
   const captured = captureComposer(app.root);
+  if (captured && captured.revision !== document.revision.id) bumpRefineSerial(app);
   const prior: ComposerSnapshot | null = captured
     ?? (restored ? { revision: document.revision.id, open: restored.open, intent: restored.intent, custom: restored.custom, focus: null, selection: undefined } : null);
   const fromRestore = !captured && !!restored;
@@ -308,6 +341,7 @@ export function decorateWorkflow(app: App, document: WorkflowDocument, restored?
 
   const composer = add(panel, el('form', 'mlv-workflow__composer')) as HTMLFormElement;
   composer.hidden = true;
+  composer.tabIndex = -1;
   // A modal popover: Tab stays inside it, Escape closes it and gives the focus back.
   composer.setAttribute('role', 'dialog');
   composer.setAttribute('aria-modal', 'true');
@@ -349,10 +383,14 @@ export function decorateWorkflow(app: App, document: WorkflowDocument, restored?
   const refreshSelection = () => showSelection(selection());
   on(refine, 'click', () => {
     if (composer.hidden) {
+      app.search.hideResults();
       // Remember who opened it; a Challenge button presses Refine… for itself.
       const active = refine.ownerDocument.activeElement as HTMLElement | null;
       if (active && !composer.contains(active) && active !== refine.ownerDocument.body) composerOpeners.set(composer, active);
       else composerOpeners.delete(composer);
+    } else {
+      bumpRefineSerial(app);
+      status.textContent = '';
     }
     composer.hidden = !composer.hidden;
     refine.setAttribute('aria-expanded', composer.hidden ? 'false' : 'true');
@@ -386,7 +424,8 @@ export function decorateWorkflow(app: App, document: WorkflowDocument, restored?
       { v: 1, type: 'refineWorkflow', revisionId: document.revision.id, intent: chosen };
     if (chosen === 'custom') message.customText = text;
     if (selectedContext) message.selection = selectedContext;
-    app.postRequest(message, (result) => onRefineResult(app, result));
+    const serial = bumpRefineSerial(app);
+    app.postRequest(message, (result) => onRefineResult(app, result, serial));
   });
   if (prior) {
     if (INTENTS.some(([value]) => value === prior.intent)) intent.value = prior.intent;
@@ -413,10 +452,15 @@ export function decorateWorkflow(app: App, document: WorkflowDocument, restored?
   }
 }
 
+/** The open Refine… popover element, or null when closed. */
+export function activeComposer(app: App): HTMLElement | null {
+  const composer = app.root.querySelector<HTMLFormElement>('.mlv-workflow__composer');
+  return composer && !composer.hidden ? composer : null;
+}
+
 /** Whether the Refine… popover is open. */
 export function composerOpen(app: App): boolean {
-  const composer = app.root.querySelector<HTMLFormElement>('.mlv-workflow__composer');
-  return !!composer && !composer.hidden;
+  return !!activeComposer(app);
 }
 
 /**
@@ -427,7 +471,10 @@ export function closeComposer(app: App, giveFocusBack = false): boolean {
   const composer = app.root.querySelector<HTMLFormElement>('.mlv-workflow__composer');
   const refine = app.root.querySelector<HTMLButtonElement>('.mlv-workflow__refine');
   if (!composer || composer.hidden) return false;
+  bumpRefineSerial(app);
   composer.hidden = true;
+  const status = composer.querySelector<HTMLElement>('.mlv-workflow__status');
+  if (status) status.textContent = '';
   const opener = composerOpeners.get(composer) || null;
   composerOpeners.delete(composer);
   if (refine) refine.setAttribute('aria-expanded', 'false');

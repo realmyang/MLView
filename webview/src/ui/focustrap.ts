@@ -42,8 +42,8 @@ export function trapTab(container: HTMLElement, ev: KeyboardEvent): boolean {
   const last = items[items.length - 1];
   const inside = !!active && container.contains(active);
   let next: HTMLElement | null = null;
-  if (ev.shiftKey && (!inside || active === first)) next = last;
-  else if (!ev.shiftKey && (!inside || active === last)) next = first;
+  if (ev.shiftKey && (!inside || active === first || active === container)) next = last;
+  else if (!ev.shiftKey && (!inside || active === last || active === container)) next = first;
   if (!next) return false;
   ev.preventDefault();
   try {

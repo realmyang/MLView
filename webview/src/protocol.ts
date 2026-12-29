@@ -17,7 +17,7 @@ export interface ProtocolHandlers {
    * `comparison`: the frame's `previous` or `replaced`, checked against the
    * document (`sanitizeComparison`); `{}` when it carried neither or they do not fit.
    */
-  workflow(document: WorkflowDocument, comparison: WorkflowComparison): void;
+  workflow(document: WorkflowDocument, comparison: WorkflowComparison & { stale?: StaleFile[] }): void;
   /**
    * The codes of a new host status banner, used only to drop a refusal they show is out of
    * date; the banner's text goes to `hostNotice`. `undefined` when the frame carried no code
@@ -53,9 +53,30 @@ export function dispatchHostMessage(msg: HostToUi, h: ProtocolHandlers): void {
     case 'init':
       h.init(msg.theme, msg.capabilities);
       return;
-    case 'workflow':
-      h.workflow(msg.document, sanitizeComparison(msg.document, msg));
+    case 'workflow': {
+      const doc = msg.document as unknown as Record<string, unknown> | null | undefined;
+      const req = doc && typeof doc === 'object' ? (doc.request as Record<string, unknown> | null | undefined) : null;
+      const cov = doc && typeof doc === 'object' ? (doc.coverage as Record<string, unknown> | null | undefined) : null;
+      if (
+        !doc || typeof doc !== 'object' ||
+        doc.workflowVersion !== '1.0' ||
+        typeof doc.title !== 'string' ||
+        !doc.revision || typeof doc.revision !== 'object' ||
+        typeof (doc.revision as { id?: unknown }).id !== 'string' || !(doc.revision as { id?: string }).id ||
+        !doc.producer || typeof doc.producer !== 'object' ||
+        !req || typeof req !== 'object' ||
+        typeof req.question !== 'string' || typeof req.scope !== 'string' ||
+        !cov || typeof cov !== 'object' ||
+        typeof cov.status !== 'string' || typeof cov.summary !== 'string' ||
+        !Array.isArray(cov.limitations) || !Array.isArray(cov.inspectedFiles) ||
+        !Array.isArray(doc.phases) || !Array.isArray(doc.nodes) || !Array.isArray(doc.edges) ||
+        !Array.isArray(doc.findings) || !Array.isArray(doc.evidence)
+      ) return;
+      const comparison: WorkflowComparison & { stale?: StaleFile[] } = sanitizeComparison(msg.document, msg);
+      if (Array.isArray(msg.stale)) comparison.stale = sanitizeStaleFiles(msg.stale);
+      h.workflow(msg.document, comparison);
       return;
+    }
     case 'workflowError': {
       // Before the mount the host bootstrap draws the banner; after it, the App does.
       const codes = Array.isArray(msg.codes) ? msg.codes.filter((code): code is string => typeof code === 'string') : undefined;

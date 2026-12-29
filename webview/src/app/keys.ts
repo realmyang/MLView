@@ -11,12 +11,34 @@
 import { handleCanvasKey } from '../ui/keymap.js';
 import { canvasCommands } from '../ui/commands.js';
 import { commandPortFor } from '../ui/appkeys.js';
+import { trapTab } from '../ui/focustrap.js';
 import { renderChrome } from './surfaces.js';
 import type { CommandPort } from '../ui/commands.js';
 import type { App } from '../app.js';
 import type { Issue } from '../types.js';
 
 export function onCanvasKey(app: App, ev: KeyboardEvent): void {
+  const modal = app.activeModal();
+  if (modal || app.modalOpen(ev.target)) {
+    if (ev.key === 'Tab' && modal) {
+      if (trapTab(modal, ev)) ev.stopPropagation();
+      return;
+    }
+    if (ev.key === 'Escape') {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (app.sheet.open) app.toggleShortcuts(false);
+      else app.closeHeaderPanels();
+      return;
+    }
+    if (ev.key === '?' && !ev.ctrlKey && !ev.metaKey && !ev.altKey && app.sheet.open) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      app.toggleShortcuts(false);
+      return;
+    }
+    return;
+  }
   const port = commandPort(app);
   handleCanvasKey(ev, canvasCommands(holdingHover(app, app.view.overviewOpen ? closingOverview(app, port) : port)));
 }
@@ -107,6 +129,7 @@ function commandPort(app: App): CommandPort {
     toggleShortcuts: (next) => app.toggleShortcuts(next),
     sheetOpen: () => app.sheet.open,
     closeHeaderPanels: () => app.closeHeaderPanels(),
+    closeSearchResults: () => app.search.closeResults(),
     collapseSheet: () => app.collapseSheet(false),
     announce: (text) => app.announce(text),
     toggleLegend: () => app.setLegend(!app.legendOpen),
@@ -149,9 +172,7 @@ function moveSelection(app: App, key: string): void {
   if (first) {
     const box = app.view.frame ? app.view.frame.boxes.get(first) : undefined;
     app.select({ kind: 'node', id: first }, { center: !!box && !app.view.viewport.isVisible(box) });
-    const element = app.view.nodeElement(first);
-    // Never scroll the canvas (`CanvasView.focusSafely`).
-    if (element) element.focus({ preventScroll: true });
+    app.view.focusTarget({ kind: 'node', id: first });
     return;
   }
   // On the walk's connection an arrow towards an end out of view looks at it, and one towards an
@@ -164,6 +185,5 @@ function moveSelection(app: App, key: string): void {
   const next = app.view.nextSelection(app.selection, key);
   if (!next) return;
   app.select({ kind: 'node', id: next.id }, { center: !next.visible });
-  const element = app.view.nodeElement(next.id);
-  if (element) element.focus({ preventScroll: true });
+  app.view.focusTarget({ kind: 'node', id: next.id });
 }

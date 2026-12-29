@@ -200,6 +200,12 @@ export class RevisionLineage {
     this.unconditional = true;
   }
 
+  /** Clear an unverified revision's fingerprint baseline when the owning workspace folder changes. */
+  clearBaseline(): void {
+    if (this.displayed && !this.displayed.verified)
+      delete this.displayed.baseline;
+  }
+
   observe(c: Candidate): Observation {
     if (c.kind === 'missing') {
       this.reset();

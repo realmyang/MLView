@@ -54,7 +54,7 @@ export const WALK_OPEN_DEBOUNCE_MS = 150;
  * A saved quote index at or past this restores at the first quote. Each evidence list of a claim
  * holds at most 100 ids, and a finding has two: its evidence and its counter-evidence.
  */
-const MAX_QUOTE = 100;
+const MAX_QUOTE = 200;
 
 /** A saved walk, validated field by field (saved state comes from the webview's storage). */
 export function sanitizeWalk(value: unknown): WalkViewState | null {
@@ -349,6 +349,7 @@ export class ReviewWalk {
    */
   openQuote(loc: Loc, focusEditor: boolean): boolean {
     if (!this.active || !loc.evidenceId) return false;
+    if (this.app.railTab !== 'inspector' || !sameClaim(this.current(), this.app.selection)) return false;
     const at = this.currentLocs().findIndex((item) => item.evidenceId === loc.evidenceId);
     if (at < 0) return false;
     this.quote = at;
@@ -382,7 +383,7 @@ export class ReviewWalk {
   /* ── host answers and document changes ─────────────────────────────── */
 
   /** A new document (`setWorkflow`). Another revision ends the walk and starts fresh. */
-  onDocument(revisionChanged: boolean): void {
+  onDocument(revisionChanged: boolean, previousStale?: readonly StaleFile[]): void {
     const revision = this.app.workflowRevision;
     if (revisionChanged) {
       if (this.active) this.stop(false);
@@ -399,10 +400,39 @@ export class ReviewWalk {
       return;
     }
     if (!this.active) return;
-    // The same revision again (a refresh): the claims are the same; keep the place.
+    // The same revision again (a refresh): drop a filter no longer offered (e.g. revision diff
+    // cleared) and keep the place when still present.
+    if (this.offered().indexOf(this.filter) < 0) this.filter = 'all';
     const before = this.current();
     this.list = this.listFor(this.filter);
+    if (!this.list.length) {
+      this.stop(false);
+      return;
+    }
     this.position = Math.max(0, positionFor(this.list, before, this.claims()));
+    if (!sameClaim(before, this.current())) {
+      this.quote = 0;
+      this.cancelTimer();
+      this.latestSeq = 0;
+      this.app.bridge.post({ v: 1, type: 'walk', state: 'clear' });
+      this.show('rest');
+      return;
+    }
+    const locs = this.currentLocs();
+    this.quote = Math.min(this.quote, Math.max(0, locs.length - 1));
+    const locBefore = this.status.loc;
+    const locAfter = locs[this.quote] || null;
+    const locKey = (loc: Loc | null | undefined): string =>
+      loc ? `${loc.evidenceId || ''}|${loc.file}|${loc.cell ?? ''}|${loc.line}|${loc.endLine ?? ''}` : '';
+    if (locKey(locBefore) !== locKey(locAfter)) {
+      this.cancelTimer();
+      this.latestSeq = 0;
+      this.blockedReason = undefined;
+      this.status = this.unansweredStatus('idle');
+    } else if (previousStale !== undefined) {
+      this.reconcileStatusForStale(previousStale);
+    }
+    this.app.far.sync();
     this.render();
   }
 
@@ -446,6 +476,10 @@ export class ReviewWalk {
     if (this.offered().indexOf(this.filter) < 0) this.filter = 'all';
     const before = this.current();
     this.list = this.listFor(this.filter);
+    if (!this.list.length) {
+      this.stop(false);
+      return;
+    }
     this.position = Math.max(0, positionFor(this.list, before, this.claims()));
     if (!sameClaim(before, this.current())) {
       this.quote = 0;
@@ -455,23 +489,45 @@ export class ReviewWalk {
       this.show('rest');
       return;
     }
-    if (this.timer !== null) this.status = this.unansweredStatus('opening');
-    else if (this.latestSeq === 0 && (this.status.state === 'idle' || this.status.state === 'blocked')) this.status = this.unansweredStatus('idle');
-    else if (this.status.state === 'blocked' && this.status.loc) {
-      const file = this.status.loc.file;
-      const was = previous.find((item) => item.path === file);
-      const now = this.app.freshness.reasonOf(file);
-      // The host's answer is about the file as it was; a later answer to that open is dropped.
-      if ((was ? was.reason : undefined) !== now && (now || staleBlock(this.blockedReason))) {
-        this.latestSeq = 0;
-        this.status = this.unansweredStatus('idle');
-      }
-    }
+    this.reconcileStatusForStale(previous);
     this.render();
   }
 
+  private reconcileStatusForStale(previous: readonly StaleFile[]): void {
+    if (this.timer !== null) this.status = this.unansweredStatus('opening');
+    else if (this.latestSeq === 0 && (this.status.state === 'idle' || this.status.state === 'blocked')) this.status = this.unansweredStatus('idle');
+    else if (this.status.loc) {
+      const file = this.status.loc.file;
+      const was = previous.find((item) => item.path === file);
+      const now = this.app.freshness.reasonOf(file);
+      if ((was ? was.reason : undefined) !== now) {
+        if (this.status.state === 'blocked' && (now || staleBlock(this.blockedReason))) {
+          // The host's answer is about the file as it was; a later answer to that open is dropped.
+          this.latestSeq = 0;
+          this.blockedReason = now;
+          this.status = this.unansweredStatus('idle');
+        } else if (this.status.state === 'done' && now) {
+          this.latestSeq = 0;
+          this.blockedReason = now;
+          this.status = this.unansweredStatus('idle');
+        } else if (this.status.state === 'opening' && now) {
+          this.blockedReason = now;
+          this.status = this.unansweredStatus('opening');
+        }
+      }
+    }
+  }
+
   private onResult(result: ActionResult, seq: number): void {
-    if (!this.active || seq !== this.latestSeq || result.outcome === 'cancelled') return;
+    if (!this.active || seq !== this.latestSeq) return;
+    if (result.outcome === 'cancelled') {
+      this.latestSeq = 0;
+      const status = this.unansweredStatus('idle');
+      this.blockedReason = status.state === 'blocked' && status.loc ? this.app.freshness.reasonOf(status.loc.file) : undefined;
+      this.status = status;
+      this.render();
+      return;
+    }
     if (result.outcome === 'done') this.status = this.statusFor('done', undefined, this.latestFocus);
     else {
       this.blockedReason = result.outcome === 'blocked' ? result.reason : undefined;

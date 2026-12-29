@@ -366,12 +366,13 @@ test('a new page drops a numbered open the old page started', async () => {
 });
 
 /**
- * Count fs.promises.readFile calls for `file` while `run` runs (the bundle reads through live getters).
+ * Count fs.promises.readFile / fs.promises.open calls for `file` while `run` runs (the bundle reads through live getters).
  * Matched by identity on disk: the host reads a cited file at its realpath, which on a Windows runner
  * is the long form of a temp folder that os.tmpdir() spells in 8.3 short form (RUNNER~1).
  */
 async function countReads(file, run) {
-  const original = fsp.readFile;
+  const originalReadFile = fsp.readFile;
+  const originalOpen = fsp.open;
   const identity = (p) => {
     let real;
     try {
@@ -385,12 +386,17 @@ async function countReads(file, run) {
   let reads = 0;
   fsp.readFile = function (target, ...rest) {
     if (typeof target === 'string' && identity(target) === want) reads++;
-    return original.call(this, target, ...rest);
+    return originalReadFile.call(this, target, ...rest);
+  };
+  fsp.open = function (target, ...rest) {
+    if (typeof target === 'string' && identity(target) === want) reads++;
+    return originalOpen.call(this, target, ...rest);
   };
   try {
     await run();
   } finally {
-    fsp.readFile = original;
+    fsp.readFile = originalReadFile;
+    fsp.open = originalOpen;
   }
   return reads;
 }
@@ -436,4 +442,75 @@ test('blocked-open wording names the file, the reason and that nothing was opene
   assert.equal(api.blockedOpenText('elsewhere', 'a.py', { folder: './copy/' }), 'a.py is not in the workspace root; it is unchanged in ./copy/. Not opened.');
   assert.equal(api.blockedOpenText('unsaved', 'a.py'), 'Unsaved changes in a.py no longer contain the cited lines; not opened. Save or revert the file.');
   assert.equal(api.blockedOpenText('unchecked', 'a.py', { issue: 'bad' }), 'a.py could not be checked (bad); not opened.');
+});
+
+test('reopen invalidates jumpChecks so adopted stale same-ID revisions block jumps and fresh ones allow them', async () => {
+  const files = { 'source.py': 'fit()\n' };
+  const freshR1 = h.verify(h.workflow('source.py', { id: 'r1' }), files);
+  const staleR1 = h.verify(h.workflow('source.py', { id: 'r1' }), { 'source.py': 'older()\n' });
+  staleR1.title = 'Stale R1';
+
+  // (a) Fresh r1 -> same-id-changed stale r1 retained -> jump caches fresh -> reopen() adopts stale r1 -> jump must block.
+  const { panel, controller, artifact } = await open({ raw: freshR1, files });
+  h.writeJson(artifact, staleR1);
+  await h.diskEvent(panel, 'change', artifact, 'same-id-changed rejection did not settle');
+  assert.ok((h.lastBanner(panel).codes || []).includes('same-id-changed'));
+
+  walkOpen(panel, 'e', 1);
+  await h.waitFor(() => openResults(panel).length === 1, 'retained fresh jump did not complete');
+  assert.equal(openResults(panel)[0].outcome, 'done');
+  assert.equal(shown().length, 1);
+
+  await controller.open(vscode.Uri.file(artifact));
+  await h.tick();
+  assert.ok((h.lastBanner(panel).codes || []).includes('stale'));
+
+  walkOpen(panel, 'e', 2);
+  await h.waitFor(() => openResults(panel).length === 2, 'post-reopen stale jump was not answered');
+  assert.equal(openResults(panel)[1].outcome, 'blocked');
+  assert.equal(openResults(panel)[1].reason, 'changed');
+  assert.equal(shown().length, 1, 'no editor opened for adopted stale revision');
+
+  // (b) Inverse: stale r1 cached blocked -> overwrite with fresh r1 -> reopen() adopts fresh r1 -> jump must open.
+  h.writeJson(artifact, freshR1);
+  await controller.open(vscode.Uri.file(artifact));
+  await h.tick();
+  assert.deepEqual(h.lastBanner(panel).codes || [], []);
+
+  walkOpen(panel, 'e', 3);
+  await h.waitFor(() => openResults(panel).length === 3, 'post-reopen fresh jump was not answered');
+  assert.equal(openResults(panel)[2].outcome, 'done');
+  assert.equal(shown().length, 2, 'editor opened after adopting fresh revision');
+});
+
+test('transient EBUSY retry refreshing verification invalidates prior jumpChecks', async () => {
+  const files = { 'source.py': 'fit()\n' };
+  const staleR1 = h.verify(h.workflow('source.py', { id: 'r1' }), { 'source.py': 'older()\n' });
+  const freshR1 = h.verify(h.workflow('source.py', { id: 'r1' }), files);
+
+  let busy = false;
+  const io = {
+    readArtifact: async (fsPath) => (busy ? { kind: 'unreadable', detail: 'EBUSY', transient: true } : api.readArtifactFile(fsPath))
+  };
+  const { panel, artifact } = await open({ raw: staleR1, files, io });
+  assert.ok((h.lastBanner(panel).codes || []).includes('stale'));
+
+  // Populate jumpChecks with stale verdict for r1.
+  walkOpen(panel, 'e', 1);
+  await h.waitFor(() => openResults(panel).length === 1, 'initial stale jump not answered');
+  assert.equal(openResults(panel)[0].outcome, 'blocked');
+  assert.equal(openResults(panel)[0].reason, 'changed');
+
+  // Replace verification block with fresh hashes; first read hits transient EBUSY, retry succeeds.
+  h.writeJson(artifact, freshR1);
+  busy = true;
+  vscode.__fireWatcher('change', artifact);
+  await h.waitFor(() => (h.lastBanner(panel).codes || []).includes('unreadable'), 'transient EBUSY banner did not appear');
+  busy = false;
+  await h.waitFor(() => (h.lastBanner(panel).codes || []).length === 0, 'retry did not refresh verification');
+
+  walkOpen(panel, 'e', 2);
+  await h.waitFor(() => openResults(panel).length === 2, 'post-retry fresh jump not answered');
+  assert.equal(openResults(panel)[1].outcome, 'done');
+  assert.equal(shown().length, 1, 'jump opened source after retry refreshed verification');
 });

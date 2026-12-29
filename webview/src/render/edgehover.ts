@@ -31,7 +31,12 @@ import type { ViewportController } from './canvas.js';
 export const EDGE_PICK_PX = 10;
 
 /** Anything on this list owns its own pixels outright; cables never win there. */
-const OPAQUE = '.mlv-node, .mlv-group, .mlv-phaseindex, .mlv-overview, .mlv-zoom, .mlv-tooltip, .mlv-toasts, .mlv-state, .mlv-farcap';
+const OPAQUE = '.mlv-node, .mlv-group, .mlv-phaseindex, .mlv-overview, .mlv-zoom, .mlv-tooltip, .mlv-toasts, .mlv-state, .mlv-farcap, .mlv-legend';
+
+function elementHasFocus(element: SVGElement): boolean {
+  const active = element.ownerDocument ? element.ownerDocument.activeElement : null;
+  return !!active && element.contains(active);
+}
 
 export interface EdgeHoverHost {
   canvas: HTMLElement;
@@ -105,7 +110,7 @@ export class EdgeHover {
       return;
     }
     const previous = this.host.edges().get(this.currentId);
-    if (previous) previous.classList.remove('is-hover');
+    if (previous && !elementHasFocus(previous)) previous.classList.remove('is-hover');
     this.currentId = null;
     if (this.host.changed) this.host.changed(null);
     this.host.close();
@@ -161,7 +166,7 @@ export class EdgeHover {
     const edges = this.host.edges();
     if (this.currentId) {
       const previous = edges.get(this.currentId);
-      if (previous) previous.classList.remove('is-hover');
+      if (previous && !elementHasFocus(previous)) previous.classList.remove('is-hover');
     }
     this.currentId = id;
     if (route) {
@@ -169,10 +174,10 @@ export class EdgeHover {
       if (g) {
         g.classList.add('is-hover');
         // Raise it, so the cable the user is on is also the one the DOM hands
-        // the next pointer event to. Guarded: re-appending an element that is
-        // already last would re-enter this on every move.
+        // the next pointer event to. Skip reparenting when this cable holds
+        // DOM focus, because appendChild would drop focus via synthetic blur.
         const parent = g.parentNode;
-        if (parent && parent.lastChild !== g) parent.appendChild(g);
+        if (parent && parent.lastChild !== g && !elementHasFocus(g)) parent.appendChild(g);
       }
     }
     if (this.host.changed) this.host.changed(route);

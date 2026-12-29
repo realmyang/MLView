@@ -1315,3 +1315,119 @@ test('a zoom the reader chose is still kept after the panel was hidden and shown
     again.app.destroy();
   }
 });
+
+test('a same-revision refresh that drops previous falls back from Changed in this revision to All claims', async () => {
+  const r1 = orderDoc();
+  const r2 = orderDoc();
+  r2.revision = { id: 'o2', parent: 'o1' };
+  r2.nodes[0].label = 'Load updated batches';
+  const ctx = await mount(r2, { width: 1440 });
+  try {
+    ctx.app.setWorkflow(r2, undefined, { previous: r1 });
+    assert.equal(ctx.app.walk.start('revision'), true);
+    assert.equal(ctx.app.walk.filter, 'revision');
+    assert.ok(ctx.app.walk.list.length > 0);
+    // Same-revision refresh with no comparison drops the revision filter instead of leaving an empty walk.
+    ctx.app.setWorkflow(r2);
+    assert.equal(ctx.app.walk.active, true);
+    assert.equal(ctx.app.walk.filter, 'all');
+    assert.ok(ctx.app.walk.list.length > 0);
+  } finally {
+    ctx.app.destroy();
+  }
+});
+
+test('restoring a review walk preserves quote indices above 100 across evidence and counter-evidence', async () => {
+  const manyQuotes = orderDoc();
+  const extraEv = Array.from({ length: 160 }, (_, i) => ({
+    id: 'eq-' + i,
+    file: 'train.py',
+    line: i + 1,
+    endLine: i + 1,
+    quote: 'line_' + i + '()',
+  }));
+  manyQuotes.evidence = manyQuotes.evidence.concat(extraEv);
+  manyQuotes.findings = [{
+    id: 'f-many',
+    title: 'Many citations',
+    message: 'Finding with 160 evidence and counter-evidence quotes.',
+    severity: 'high',
+    nodeIds: ['load'],
+    basis: 'observed',
+    evidence: extraEv.slice(0, 100).map((e) => e.id),
+    counterEvidence: extraEv.slice(100, 160).map((e) => e.id),
+  }];
+  const saved = {
+    workflowRevision: manyQuotes.revision.id,
+    walk: { filter: 'all', claim: { kind: 'issue', id: 'f-many' }, active: true, quote: 150 },
+  };
+  const ctx = await mount(manyQuotes, { width: 1440, state: saved });
+  try {
+    assert.equal(ctx.app.walk.active, true);
+    eq(ctx.app.walk.current(), { kind: 'issue', id: 'f-many' });
+    assert.equal(ctx.app.getState().walk.quote, 150, 'quote index 150 survives sanitizeWalk');
+  } finally {
+    ctx.app.destroy();
+  }
+});
+
+test('clicking Open on a shared evidenceId from another claim or the Findings tab does not hijack walk.quote', async () => {
+  const sharedDoc = orderDoc();
+  // Walk starts on 'notObserved': first claim is an inferred/unresolved claim; give it two quotes (e-a, e-shared)
+  // and give an observed node outside the 'notObserved' walk the same e-shared evidence.
+  sharedDoc.evidence.push(
+    { id: 'e-a', file: 'train.py', line: 1, endLine: 1, quote: 'a()' },
+    { id: 'e-shared', file: 'train.py', line: 2, endLine: 2, quote: 'shared()' },
+  );
+  sharedDoc.nodes[0].basis = 'observed';
+  sharedDoc.nodes[0].evidence = ['e-shared'];
+  const nonObsNode = sharedDoc.nodes.find((n) => n.basis !== 'observed');
+  assert.ok(nonObsNode);
+  nonObsNode.evidence = ['e-a', 'e-shared'];
+  sharedDoc.findings[0].evidence = ['e-shared'];
+
+  const ctx = await mount(sharedDoc, { width: 1440 });
+  try {
+    assert.equal(ctx.app.walk.start('notObserved'), true);
+    // Step onto the non-observed node with quotes [e-a, e-shared].
+    while (ctx.app.walk.current().id !== nonObsNode.id) press(ctx, 'j');
+    assert.equal(ctx.app.walk.quote, 0);
+
+    // 1. Select the observed node (not in the notObserved walk) sharing e-shared, and click Open in Selection.
+    ctx.app.select({ kind: 'node', id: sharedDoc.nodes[0].id }, { tab: 'inspector' });
+    const openInSel = $(ctx, '.mlv-rail__panel:not([hidden]) .mlv-quote__open');
+    assert.ok(openInSel);
+    const beforeCount = opens(ctx).length;
+    openInSel.click();
+    assert.equal(opens(ctx).length, beforeCount + 1);
+    const postedSel = opens(ctx).at(-1);
+    assert.notEqual(postedSel.walk, true, 'non-walk claim opens without walk: true');
+    assert.equal(postedSel.seq, undefined, 'non-walk claim carries no walk seq');
+    assert.equal(ctx.app.walk.quote, 0, 'walk.quote is not mutated by another claim');
+    assert.match(ctx.app.liveEl.textContent, /Opening train\.py:2 beside the diagram/);
+
+    // 2. Findings tab: open an expanded finding citing e-shared; walk.quote stays 0 and walk is not set.
+    ctx.app.focusIssue(sharedDoc.findings[0].id, { fromList: 'issues' });
+    ctx.app.setRailTab('issues');
+    const findingOpen = $(ctx, '.mlv-rail__panel:not([hidden]) .mlv-issue__detail .mlv-btn');
+    if (findingOpen) {
+      const beforeIssue = opens(ctx).length;
+      findingOpen.click();
+      if (opens(ctx).length > beforeIssue) {
+        assert.notEqual(opens(ctx).at(-1).walk, true, 'Findings tab Open does not hijack walk');
+        assert.equal(ctx.app.walk.quote, 0);
+      }
+    }
+
+    // 3. When the shared file turns stale, openQuote returns false for the non-walk claim so openLocation surfaces the stale toast.
+    ctx.bridge.send({ v: 1, type: 'stale', files: [{ path: 'train.py', reason: 'changed' }] });
+    ctx.app.select({ kind: 'node', id: sharedDoc.nodes[0].id }, { tab: 'inspector' });
+    const sharedLoc = { file: 'train.py', absFile: '', line: 2, col: 0, endLine: 2, endCol: 0, evidenceId: 'e-shared' };
+    assert.equal(ctx.app.walk.openQuote(sharedLoc, false), false, 'openQuote refuses non-walk claim');
+    ctx.app.openLocation(sharedLoc, false);
+    assert.equal(ctx.app.walk.quote, 0, 'stale non-walk Open does not mutate walk.quote');
+    assert.ok($$(ctx, '.mlv-toast').some((t) => /train\.py: changed since publishing\. Not opened/.test(t.textContent)));
+  } finally {
+    ctx.app.destroy();
+  }
+});

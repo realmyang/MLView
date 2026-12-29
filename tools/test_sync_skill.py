@@ -1,8 +1,10 @@
 import importlib.util
 import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPT = Path(__file__).with_name("sync-skill.py")
 SPEC = importlib.util.spec_from_file_location("sync_skill", SCRIPT)
@@ -53,6 +55,34 @@ class SyncSkillTests(unittest.TestCase):
                 self.skipTest(f"symlink creation unavailable: {exc}")
             with self.assertRaisesRegex(ValueError, "must not contain symlinks"):
                 sync_skill.files(skill)
+
+    def test_file_inventory_rejects_directory_links(self):
+        with tempfile.TemporaryDirectory() as temp:
+            skill = Path(temp) / "skill"
+            refs = skill / "references"
+            refs.mkdir(parents=True)
+            (refs / "guide.md").write_text("inside", encoding="utf-8")
+            with mock.patch.object(sync_skill, "is_link", side_effect=lambda p: p == refs):
+                with self.assertRaisesRegex(ValueError, "must not contain symlinks"):
+                    sync_skill.files(skill)
+            hidden = skill / ".hidden"
+            hidden.mkdir()
+            (hidden / "secret.md").write_text("ignored", encoding="utf-8")
+            with mock.patch.object(sync_skill, "is_link", side_effect=lambda p: p == hidden):
+                self.assertEqual({Path("references/guide.md"): refs / "guide.md"}, sync_skill.files(skill))
+
+    @unittest.skipUnless(os.name == "nt", "NTFS directory junctions are Windows-only")
+    def test_file_inventory_rejects_windows_junction(self):
+        with tempfile.TemporaryDirectory() as temp, tempfile.TemporaryDirectory() as outside:
+            skill = Path(temp) / "skill"
+            skill.mkdir()
+            junction = skill / "references"
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(junction), outside], check=True, capture_output=True)
+            try:
+                with self.assertRaisesRegex(ValueError, "must not contain symlinks"):
+                    sync_skill.files(skill)
+            finally:
+                os.rmdir(junction)
 
 
 if __name__ == "__main__": unittest.main()

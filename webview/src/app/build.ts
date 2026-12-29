@@ -25,6 +25,7 @@ import { WalkBar } from '../ui/walkbar.js';
 import { runExport } from './exporting.js';
 import { renderChrome, renderRail } from './surfaces.js';
 import { syncCollapsed } from './documents.js';
+import { closeComposer, composerOpen } from '../workflow.js';
 import type { CanvasHost } from '../canvas/host.js';
 import type { App } from '../app.js';
 
@@ -38,7 +39,10 @@ export function buildAppUi(app: App): void {
   // ONE header row (title, provenance, search, severity, not observed, ..., Refine…)
   // and a status bar.
   app.chrome = new Chrome({
-    onQuery: (q) => app.search.run(q),
+    onQuery: (q) => {
+      if (q) closeComposer(app, false);
+      app.search.run(q);
+    },
     onSearchKey: (ev) => app.search.handleKey(ev),
     onSearchOpen: () => app.focusSearch(),
     onSeverity: (sev) => app.applyFilters(() => app.filters.toggleSeverity(sev)),
@@ -46,19 +50,29 @@ export function buildAppUi(app: App): void {
     // The provenance chip, the status bar's coverage item and the ... menu open About. A
     // keyboard activation (a click with no pointer detail) also moves the focus into it.
     onAbout: (byKeyboard) => app.showAbout({ focus: byKeyboard }),
-    onZoom: (dir) => app.view.zoomStep(dir),
+    onZoom: (dir) => {
+      app.dismissOverviewForDiagramAction();
+      app.view.zoomStep(dir);
+    },
     onToggleLegend: (next) => app.setLegend(next),
     onToggleFlow: (next) => app.setFlow(next),
     onTogglePhaseIndex: (shown) => app.setPhaseIndexShown(shown),
     // The ... menu's Phase overview, as Shift+0 (it closes an open one).
     onOverview: () => app.toggleOverview(true),
     onToggleRail: () => app.toggleRail(),
-    onFitWhole: () => app.view.fitWhole(),
+    onFitWhole: () => {
+      app.dismissOverviewForDiagramAction();
+      app.view.fitWhole();
+    },
     onZoomToSelection: () => app.zoomToSelection(),
     onExport: (action) => runExport(app, action),
     onShortcuts: () => app.toggleShortcuts(true),
     // The menu reads the state as it opens (the selection changes without a chrome repaint).
-    onMenuOpen: () => renderChrome(app),
+    onMenuOpen: () => {
+      closeComposer(app, false);
+      app.search.hideResults();
+      renderChrome(app);
+    },
     // The header's Review button and the ... menu's item start or end the walk. A walk
     // they start gives the keyboard to the diagram, as "Review affected claims" does, so j and k
     // step at once instead of reaching a header button. The menu has
@@ -85,6 +99,11 @@ export function buildAppUi(app: App): void {
       app.walk.step(delta);
     },
     onExit: () => {
+      app.walk.stop();
+      focusCanvas(app);
+    },
+    onEscape: () => {
+      if (app.dismissOverlay()) return;
       app.walk.stop();
       focusCanvas(app);
     },
@@ -132,7 +151,29 @@ export function buildAppUi(app: App): void {
       app.saveSoon();
     },
     blurToCanvas: () => app.view.canvasEl.focus(),
-  });
+  }, app.chrome.search);
+
+  // Entering the search field directly or pressing outside the Refine… popover dismisses it so it
+  // never occludes search results or keeps modal shortcut suppression active. Registered once per
+  // App lifecycle (never inside decorateWorkflow) so document refreshes do not duplicate listeners.
+  app.disposers.push(on(app.chrome.searchInput, 'focus', () => { closeComposer(app, false); }));
+  const doc = app.root.ownerDocument;
+  if (doc) {
+    app.disposers.push(
+      on(doc, 'pointerdown', (ev: PointerEvent) => {
+        if (!composerOpen(app)) return;
+        const target = ev.target as HTMLElement | null;
+        if (
+          target &&
+          typeof target.closest === 'function' &&
+          target.closest('.mlv-workflow__composer, .mlv-workflow__refine, .mlv-insp__challenge, .mlv-insp__refine')
+        ) {
+          return;
+        }
+        closeComposer(app, false);
+      }),
+    );
+  }
 
   app.rail = new Rail({
     onTab: (tab) => app.setRailTab(tab),
@@ -169,6 +210,8 @@ export function buildAppUi(app: App): void {
       if (!app.walk.openQuote(loc, !!focusEditor)) app.openLocation(loc, focusEditor);
     },
     onResize: (w) => app.setRailWidth(w),
+    dockedWidth: () => app.railWidth,
+    dockedWidthMax: () => app.dockedWidthMax(),
     onSelectLane: (laneId) => app.selectLane(laneId),
     onToggleCollapse: (id) => {
       if (app.index && app.index.isGroup(id)) app.view.toggleCollapse(id);
@@ -187,9 +230,10 @@ export function buildAppUi(app: App): void {
       if (app.walk.start('revision')) focusCanvas(app);
     },
     onSheetToggle: () => app.toggleRail(),
-    // Escape inside the open sheet ends a running walk first (one Escape always ends it)
-    // and gives the focus back to the diagram; otherwise it collapses the sheet.
+    // Escape inside the open sheet dismisses higher overlays first, then ends a running walk,
+    // and otherwise collapses the sheet.
     onSheetCollapse: () => {
+      if (app.dismissOverlay()) return;
       if (app.walk.stop()) focusCanvas(app);
       else app.collapseSheet(true);
     },
@@ -265,6 +309,7 @@ export function canvasHost(app: App): CanvasHost {
       app.far.sync();
     },
     onViewportChange: (vp) => {
+      if (app.destroyed) return;
       app.viewportState = { x: vp.x, y: vp.y, zoom: vp.zoom };
       // The caps of a far connection, and what the walk bar says of it, follow the view.
       app.far.sync();

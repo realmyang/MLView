@@ -540,10 +540,15 @@ export function capPoint(points: readonly XY[], vp: Viewport, area: Area, covere
 export function stepRanks(index: GraphIndex): Map<string, number> {
   const ranks = new Map<string, number>();
   let n = 0;
-  const visit = (id: string): void => {
-    if (ranks.has(id) || !index.nodeById.has(id)) return;
-    ranks.set(id, index.isGroup(id) ? n : n++);
-    for (const child of index.laneChildren(id)) visit(child);
+  const visit = (start: string): void => {
+    const stack: string[] = [start];
+    while (stack.length > 0) {
+      const id = stack.pop()!;
+      if (ranks.has(id) || !index.nodeById.has(id)) continue;
+      ranks.set(id, index.isGroup(id) ? n : n++);
+      const kids = index.laneChildren(id);
+      for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
+    }
   };
   for (const lane of index.lanes) for (const root of index.roots(lane.id)) visit(root);
   for (const node of index.graph.nodes || []) visit(node.id);

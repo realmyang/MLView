@@ -4,14 +4,15 @@ from __future__ import annotations
 
 import argparse
 import filecmp
+import os
 import shutil
 import sys
 from pathlib import Path
 
 try:
-    from tools.package_skill import portable
+    from tools.package_skill import is_link, portable
 except ModuleNotFoundError:  # Run as a script: tools/ is on sys.path.
-    from package_skill import portable
+    from package_skill import is_link, portable
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "skills" / "mlview"
@@ -21,14 +22,28 @@ TARGET = ROOT / "claude-plugin" / "skills" / "mlview"
 def files(root: Path) -> dict[Path, Path]:
     """The portable skill files under root (package_skill.portable), keyed by relative path."""
     result: dict[Path, Path] = {}
-    for path in root.rglob("*"):
-        relative = path.relative_to(root)
-        if not portable(relative):
-            continue
-        if path.is_symlink():
-            raise ValueError(f"skill tree must not contain symlinks: {relative.as_posix()}")
-        if path.is_file():
-            result[relative] = path
+    for folder, folders, names in os.walk(root):
+        folder_path = Path(folder)
+        folders.sort()
+        kept: list[str] = []
+        for name in folders:
+            child = folder_path / name
+            relative = child.relative_to(root)
+            if not portable(relative):
+                continue
+            if is_link(child):
+                raise ValueError(f"skill tree must not contain symlinks: {relative.as_posix()}")
+            kept.append(name)
+        folders[:] = kept
+        for name in sorted(names):
+            child = folder_path / name
+            relative = child.relative_to(root)
+            if not portable(relative):
+                continue
+            if is_link(child):
+                raise ValueError(f"skill tree must not contain symlinks: {relative.as_posix()}")
+            if child.is_file():
+                result[relative] = child
     return result
 
 

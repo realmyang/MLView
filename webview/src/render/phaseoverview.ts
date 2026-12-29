@@ -103,27 +103,32 @@ export function overviewInput(index: GraphIndex, keep: IssuePredicate): Overview
   }
   const seen = new Set<string>();
   let unplacedSteps = 0;
-  const add = (id: string, depth: number): void => {
-    if (seen.has(id)) return;
-    const node = index.nodeById.get(id);
-    if (!node) return;
-    seen.add(id);
-    const at = position.get(node.stage);
-    if (at === undefined) unplacedSteps++;
-    else {
-      const phase = phases[at];
-      const basis = node.basis || '';
-      if (basis === 'inferred') phase.inferred++;
-      else if (basis === 'unresolved') phase.unresolved++;
-      phase.steps.push({
-        id,
-        title: node.label || node.qualname || id,
-        basis,
-        depth,
-        tags: index.issuesOf(id, keep).map((issue) => ({ short: issue.short || issue.id, id: issue.id, severity: normalizeSeverity(issue.severity) })),
-      });
+  const add = (startId: string, startDepth: number): void => {
+    const stack: Array<{ id: string; depth: number }> = [{ id: startId, depth: startDepth }];
+    while (stack.length > 0) {
+      const cur = stack.pop()!;
+      if (seen.has(cur.id)) continue;
+      const node = index.nodeById.get(cur.id);
+      if (!node) continue;
+      seen.add(cur.id);
+      const at = position.get(node.stage);
+      if (at === undefined) unplacedSteps++;
+      else {
+        const phase = phases[at];
+        const basis = node.basis || '';
+        if (basis === 'inferred') phase.inferred++;
+        else if (basis === 'unresolved') phase.unresolved++;
+        phase.steps.push({
+          id: cur.id,
+          title: node.label || node.qualname || cur.id,
+          basis,
+          depth: cur.depth,
+          tags: index.issuesOf(cur.id, keep).map((issue) => ({ short: issue.short || issue.id, id: issue.id, severity: normalizeSeverity(issue.severity) })),
+        });
+      }
+      const kids = index.laneChildren(cur.id);
+      for (let i = kids.length - 1; i >= 0; i--) stack.push({ id: kids[i], depth: cur.depth + 1 });
     }
-    for (const child of index.laneChildren(id)) add(child, depth + 1);
   };
   for (const lane of index.lanes) for (const root of index.roots(lane.id)) add(root, 0);
   // A step the drawn hierarchy did not reach is still listed in its phase.
@@ -392,7 +397,7 @@ export function phaseOverviewLayout(input: OverviewInput, w: number, h: number):
   const textW = Math.max(80, viewW - 2 * pad);
   const linesFor = (text: string) => Math.max(1, Math.ceil((text.length * SUMMARY_CHAR_W) / textW));
   const lines = linesFor(summary) + (key ? linesFor(key) : 0);
-  const header = { x: pad, y: pad, w: viewW - 2 * pad, h: HEADER_TITLE_H + lines * HEADER_LINE_H + HEADER_PAD, lines, summary, key };
+  const header = { x: pad, y: pad, w: Math.max(0, viewW - 2 * pad), h: HEADER_TITLE_H + lines * HEADER_LINE_H + HEADER_PAD, lines, summary, key };
 
   // Rows per block, then trim the block with the most rows until the whole thing fits.
   const rowsNeeded = input.phases.map((phase) => Math.ceil(phase.steps.length / cols));
@@ -482,11 +487,11 @@ export function phaseOverviewLayout(input: OverviewInput, w: number, h: number):
   });
 
   const height = Math.ceil(y - GAP + pad);
-  const width = Math.ceil(Math.min(viewW, x0 + gutter + pad));
+  const width = Math.max(viewW, Math.ceil(x0 + gutter + pad));
   return {
     viewW,
     viewH,
-    width: Math.max(width, viewW),
+    width,
     height,
     scrolls: height > viewH,
     narrow,

@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 from zipfile import ZipFile
 
 SCRIPT = Path(__file__).with_name("package_skill.py")
@@ -92,6 +93,43 @@ class PackageSkillTests(unittest.TestCase):
                 self.skipTest(f"symlink creation unavailable: {exc}")
             with self.assertRaisesRegex(ValueError, "must not contain symlinks"):
                 packager.canonical_files(source)
+
+    def test_is_link_detects_ntfs_junction_reparse_tag_without_cloud_false_positive(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "dir"
+            path.mkdir()
+            mount_stat = mock.Mock(st_reparse_tag=0xA0000003)
+            cloud_stat = mock.Mock(st_reparse_tag=0x9000001A)
+            with mock.patch.object(packager.os, "name", "nt"), \
+                 mock.patch.object(packager.os, "lstat", return_value=mount_stat):
+                self.assertTrue(packager.is_link(path))
+            with mock.patch.object(packager.os, "name", "nt"), \
+                 mock.patch.object(packager.os, "lstat", return_value=cloud_stat):
+                self.assertFalse(packager.is_link(path))
+            with mock.patch.object(packager, "is_link", side_effect=lambda p: p == path):
+                with self.assertRaisesRegex(ValueError, "must not contain symlinks"):
+                    packager.canonical_files(Path(temp))
+            # A non-portable linked directory (such as .hidden) is pruned without descending.
+            hidden = Path(temp) / ".hidden"
+            hidden.mkdir()
+            (hidden / "SKILL.md").write_text("ignored", encoding="utf-8")
+            (path / "SKILL.md").write_text("real", encoding="utf-8")
+            with mock.patch.object(packager, "is_link", side_effect=lambda p: p == hidden):
+                self.assertEqual({"dir/SKILL.md": b"real"}, packager.canonical_files(Path(temp)))
+
+    @unittest.skipUnless(os.name == "nt", "NTFS directory junctions are Windows-only")
+    def test_canonical_payload_rejects_windows_junction(self):
+        with tempfile.TemporaryDirectory() as temp, tempfile.TemporaryDirectory() as outside:
+            source = Path(temp) / "skill"
+            source.mkdir()
+            junction = source / "references"
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(junction), outside], check=True, capture_output=True)
+            try:
+                self.assertTrue(packager.is_link(junction))
+                with self.assertRaisesRegex(ValueError, "must not contain symlinks"):
+                    packager.canonical_files(source)
+            finally:
+                os.rmdir(junction)
 
     def test_archives_are_reproducible_and_exact_canonical_copies(self):
         expected = packager.canonical_files()

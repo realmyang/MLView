@@ -415,3 +415,90 @@ test('an open composer survives a webview recreation for the same revision', asy
   assert.equal(q(hostile, '.mlv-workflow__custom').value.length, 500);
   hostile.app.destroy();
 });
+
+test('malformed workflow frames are dropped without throwing or replacing the active document', async () => {
+  const ctx = await mount(workflow('r1'));
+  for (const badDoc of [
+    null,
+    undefined,
+    'not-an-object',
+    { revision: { id: 'r2' } },
+    { workflowVersion: '2.0', revision: { id: 'r2' } },
+    { workflowVersion: '1.0' },
+    { workflowVersion: '1.0', revision: { id: '' } },
+    { workflowVersion: '1.0', revision: { id: 123 } },
+    { workflowVersion: '1.0', revision: { id: 'r2' } },
+    {
+      workflowVersion: '1.0', title: 'Malformed', revision: { id: 'r2' },
+      producer: { host: 'codex' }, request: { question: 'q', scope: 's' },
+      coverage: { status: 'scoped', summary: 's', inspectedFiles: [], limitations: [] },
+      phases: [], nodes: [], edges: [], findings: [], evidence: 'not-an-array',
+    },
+    { ...workflow('r2'), title: undefined },
+    { ...workflow('r2'), request: { question: null, scope: 's' } },
+    { ...workflow('r2'), request: { question: 'q', scope: 42 } },
+    { ...workflow('r2'), coverage: { status: null, summary: 's', inspectedFiles: [], limitations: [] } },
+    { ...workflow('r2'), coverage: { status: 'scoped', summary: 123, inspectedFiles: [], limitations: [] } },
+    { ...workflow('r2'), coverage: { status: 'scoped', summary: 's', inspectedFiles: [], limitations: 'none' } },
+    { ...workflow('r2'), coverage: { status: 'scoped', summary: 's', inspectedFiles: 'train.py', limitations: [] } },
+  ]) {
+    assert.doesNotThrow(() => ctx.bridge.send({ v: 1, type: 'workflow', document: badDoc }));
+  }
+  assert.equal(ctx.app.getState().workflowRevision, 'r1');
+  ctx.app.destroy();
+});
+
+test('late Refine actionResult replies after close, ShortcutSheet open, or newer submission are ignored', async () => {
+  const ctx = await mount();
+  const q = (selector) => ctx.document.querySelector(selector);
+  try {
+    // 1. Submit -> close Refine -> open ShortcutSheet -> late done must not steal focus from ShortcutSheet.
+    q('.mlv-workflow__refine').click();
+    q('.mlv-workflow__intent').value = 'custom';
+    q('.mlv-workflow__intent').dispatchEvent(new ctx.window.Event('change', { bubbles: true }));
+    q('.mlv-workflow__custom').value = 'Old draft';
+    q('.mlv-workflow__composer').dispatchEvent(new ctx.window.Event('submit', { bubbles: true, cancelable: true }));
+    const req1 = lastOf(ctx.bridge, 'refineWorkflow');
+    q('.mlv-workflow__close').click();
+    assert.equal(q('.mlv-workflow__composer').hidden, true);
+    ctx.app.toggleShortcuts(true);
+    const sheetPanel = q('.mlv-sheet__panel');
+    assert.ok(sheetPanel.contains(ctx.document.activeElement), 'precondition: ShortcutSheet holds focus');
+    reply(ctx, req1, 'done');
+    assert.equal(ctx.app.sheet.open, true);
+    assert.ok(sheetPanel.contains(ctx.document.activeElement), 'late done does not steal focus from ShortcutSheet');
+    assert.equal(q('.mlv-workflow__composer').hidden, true);
+    ctx.app.toggleShortcuts(false);
+
+    // 2. Submit -> close Refine -> open ShortcutSheet -> late failed must not re-open Refine over ShortcutSheet.
+    q('.mlv-workflow__refine').click();
+    q('.mlv-workflow__composer').dispatchEvent(new ctx.window.Event('submit', { bubbles: true, cancelable: true }));
+    const req2 = lastOf(ctx.bridge, 'refineWorkflow');
+    ctx.app.toggleShortcuts(true);
+    assert.equal(q('.mlv-workflow__composer').hidden, true);
+    reply(ctx, req2, 'failed', { message: 'late error' });
+    assert.equal(q('.mlv-workflow__composer').hidden, true, 'late failed does not re-open Refine over ShortcutSheet');
+    ctx.app.toggleShortcuts(false);
+
+    // 3. Stale first submission reply does not clobber a newer open draft submission.
+    q('.mlv-workflow__refine').click();
+    q('.mlv-workflow__intent').value = 'custom';
+    q('.mlv-workflow__intent').dispatchEvent(new ctx.window.Event('change', { bubbles: true }));
+    q('.mlv-workflow__custom').value = 'First draft';
+    q('.mlv-workflow__composer').dispatchEvent(new ctx.window.Event('submit', { bubbles: true, cancelable: true }));
+    const reqA = lastOf(ctx.bridge, 'refineWorkflow');
+    q('.mlv-workflow__close').click();
+    q('.mlv-workflow__refine').click();
+    q('.mlv-workflow__custom').value = 'Second draft';
+    q('.mlv-workflow__composer').dispatchEvent(new ctx.window.Event('submit', { bubbles: true, cancelable: true }));
+    const reqB = lastOf(ctx.bridge, 'refineWorkflow');
+    reply(ctx, reqA, 'done');
+    assert.equal(q('.mlv-workflow__composer').hidden, false, 'stale reply leaves active submission open');
+    assert.equal(q('.mlv-workflow__custom').value, 'Second draft', 'stale reply preserves newer custom text');
+    reply(ctx, reqB, 'done');
+    assert.equal(q('.mlv-workflow__composer').hidden, true);
+    assert.equal(q('.mlv-workflow__custom').value, '');
+  } finally {
+    ctx.app.destroy();
+  }
+});

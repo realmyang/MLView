@@ -10,12 +10,12 @@ import re
 import shutil
 import sys
 import tempfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 try:
-    from tools.package_skill import bundle_identity, canonical_files, portable
+    from tools.package_skill import bundle_identity, canonical_files, is_link, portable
 except ModuleNotFoundError:  # Direct invocation from outside the checkout.
-    from package_skill import bundle_identity, canonical_files, portable
+    from package_skill import bundle_identity, canonical_files, is_link, portable
 
 SOURCE = Path(__file__).resolve().parents[1] / "skills" / "mlview"
 SKILL_LOCATIONS = (Path(".agents/skills/mlview"), Path(".claude/skills/mlview"))
@@ -43,8 +43,23 @@ def _sha256(data: bytes) -> str:
 def _safe_relative(value: object) -> bool:
     """A slash-separated relative path that stays inside the install directory."""
     return (isinstance(value, str) and bool(value) and "\\" not in value and "\0" not in value
-            and not re.match(r"[A-Za-z]:", value) and not value.startswith("/")
-            and all(part not in {"", ".", ".."} for part in value.split("/")))
+            and not value.startswith("/")
+            and all(part not in {"", ".", ".."} and not re.match(r"[A-Za-z]:", part) for part in value.split("/")))
+
+
+def _checked_child(target: Path, resolved_target: Path, rel: str) -> Path:
+    """Verify no link lies along target/rel and the destination stays inside resolved_target."""
+    parts = rel.split("/")
+    for index in range(len(parts)):
+        lexical = target / "/".join(parts[:index + 1])
+        if is_link(lexical):
+            raise ValueError("destination tree must not contain symlinks")
+    dest = target / rel
+    if not _inside(dest.parent.resolve(strict=False), resolved_target):
+        raise ValueError("destination resolves outside the workspace")
+    if dest.exists() and not _inside(dest.resolve(strict=False), resolved_target):
+        raise ValueError("destination resolves outside the workspace")
+    return dest
 
 
 def _read_manifest(target: Path) -> dict[str, str] | None:
@@ -53,7 +68,7 @@ def _read_manifest(target: Path) -> dict[str, str] | None:
     An unreadable, malformed or unsafe manifest is ignored as a whole, so every differing file is
     then treated as a local edit: the cautious reading."""
     path = target / MANIFEST_NAME
-    if path.is_symlink() or not path.is_file():
+    if is_link(path) or not path.is_file():
         return None
     try:
         value = json.loads(path.read_bytes().decode("utf-8"))
@@ -118,14 +133,14 @@ def install(workspace: Path, destination: str = ".agents/skills/mlview", *, forc
     root = workspace.resolve(strict=True)
     if not _safe_relative(destination):
         raise ValueError("destination must be a slash-separated relative path within the workspace")
-    relative = Path(*destination.split("/"))
+    parts = destination.split("/")
+    relative = Path(destination)
     skill = Path(source) if source is not None else SOURCE
     payload = canonical_files(skill)
-    target = root / relative
-    lexical = root
-    for part in relative.parts:
-        lexical = lexical / part
-        if lexical.is_symlink():
+    target = root / destination
+    for index in range(len(parts)):
+        lexical = root / "/".join(parts[:index + 1])
+        if is_link(lexical):
             if lexical == target:
                 raise ValueError("destination must not be a symlink")
             raise ValueError(f"destination ancestor {lexical.relative_to(root).as_posix()} must not be a symlink")
@@ -142,12 +157,18 @@ def install(workspace: Path, destination: str = ".agents/skills/mlview", *, forc
         raise ValueError("destination exists and is not a directory")
     existing: dict[str, Path] = {}
     if target.exists():
-        for path in target.rglob("*"):
-            if path.is_symlink():
-                raise ValueError("destination tree must not contain symlinks")
-            rel = path.relative_to(target).as_posix()
-            if path.is_file() and portable(rel):
-                existing[rel] = path
+        for folder, folders, names in os.walk(target):
+            folder_path = Path(folder)
+            for name in folders:
+                if is_link(folder_path / name):
+                    raise ValueError("destination tree must not contain symlinks")
+            for name in names:
+                path = folder_path / name
+                if is_link(path):
+                    raise ValueError("destination tree must not contain symlinks")
+                rel = path.relative_to(target).as_posix()
+                if path.is_file() and portable(rel):
+                    existing[rel] = path
     recorded = _read_manifest(target) if target.exists() else None
     owned = set(payload) | set(recorded or {})
     unowned = sorted(set(existing) - owned)
@@ -161,20 +182,33 @@ def install(workspace: Path, destination: str = ".agents/skills/mlview", *, forc
     # Delete obsolete paths before writing new payload files so case-only renames on
     # case-insensitive file systems and file/directory replacements succeed cleanly.
     for rel in sorted(set(existing) - set(payload)):
-        path = target.joinpath(*rel.split("/"))
+        path = _checked_child(target, resolved_target, rel)
         path.unlink()
         _remove_empty_parents(path, target)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.mkdir(exist_ok=True)
+    resolved_target = target.resolve(strict=True)
+    if is_link(target) or not _inside(resolved_target, root):
+        raise ValueError("destination resolves outside the workspace")
     for rel, data in sorted(payload.items()):
-        dest = target.joinpath(*rel.split("/"))
+        dest = _checked_child(target, resolved_target, rel)
         if dest.exists() and dest.is_dir():
             dest.rmdir()
         if current.get(rel) != data or not dest.is_file():
-            _write_file(dest, data, mode_from=skill.joinpath(*rel.split("/")))
+            _write_file(dest, data, mode_from=skill / rel)
+    manifest_path = _checked_child(target, resolved_target, MANIFEST_NAME)
     manifest = {"format": MANIFEST_FORMAT, "files": {rel: _sha256(data) for rel, data in sorted(payload.items())}}
-    _write_file(target / MANIFEST_NAME, (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+    _write_file(manifest_path, (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8"))
     return relative
+
+
+def _has_link_segment(base: Path, rel_name: str) -> bool:
+    cur = base
+    for part in PurePosixPath(rel_name).parts:
+        cur = cur / part
+        if is_link(cur):
+            return True
+    return False
 
 
 def doctor(workspace: Path, *, source: Path | None = None) -> tuple[dict[str, object], bool]:
@@ -189,13 +223,13 @@ def doctor(workspace: Path, *, source: Path | None = None) -> tuple[dict[str, ob
     expected_identity = bundle_identity(expected)
     for relative in SKILL_LOCATIONS:
         target = root / relative
-        # A symbolic link at the location (or on the way to it) is present but never read.
-        present = target.is_symlink() or target.is_dir()
+        # A symbolic link or junction at the location (or on the way to it) is present but never read.
+        present = is_link(target) or target.is_dir()
         lexical = root
         linked: str | None = None
         for part in relative.parts:
             lexical /= part
-            if lexical.is_symlink():
+            if is_link(lexical):
                 linked = lexical.relative_to(root).as_posix()
                 break
         unsafe_ancestor = linked is not None
@@ -204,23 +238,45 @@ def doctor(workspace: Path, *, source: Path | None = None) -> tuple[dict[str, ob
                 unsafe_ancestor = not _inside(target.resolve(strict=True), root)
             except OSError:
                 unsafe_ancestor = True
-        unsafe_tree = present and not unsafe_ancestor and any(path.is_symlink() for path in target.rglob("*"))
+        tree_link: str | None = None
+        if present and not unsafe_ancestor:
+            for folder, folders, names in os.walk(target):
+                folder_path = Path(folder)
+                linked_entry = next(
+                    (folder_path / name for name in sorted(folders) + sorted(names) if is_link(folder_path / name)),
+                    None,
+                )
+                if linked_entry is not None:
+                    tree_link = linked_entry.relative_to(root).as_posix()
+                    break
+                folders[:] = [name for name in folders if not is_link(folder_path / name)]
+        unsafe_tree = tree_link is not None
         unsafe = unsafe_ancestor or unsafe_tree
         # Do not read through unsafe ancestors or any linked subtree.
         actual = canonical_files(target) if present and not unsafe else {}
-        missing = sorted(name for name in expected if present and
-                         (unsafe_ancestor or not (target / name).is_file() or (target / name).is_symlink()))
+        if not present:
+            missing = []
+        elif not unsafe:
+            missing = sorted(set(expected) - set(actual))
+        else:
+            missing = sorted(
+                name for name in expected
+                if unsafe_ancestor or _has_link_segment(target, name) or not (target / name).is_file()
+            )
         changed = sorted(name for name in set(expected) & set(actual) if expected[name] != actual[name])
         unexpected = sorted(set(actual) - set(expected))
         identity = bundle_identity(actual) if present and not unsafe else None
+        matches_canonical = present and not unsafe and actual == expected
         installed += int(present)
-        healthy = healthy and not missing and not changed and not unexpected and not unsafe
+        healthy = healthy and not missing and not changed and not unexpected and not unsafe and (not present or matches_canonical)
         symlinked = present and linked is not None
-        if symlinked:
+        if linked is not None:
             links.append(LINK_REMEDIATION.format(path=linked))
+        elif tree_link is not None:
+            links.append(LINK_REMEDIATION.format(path=tree_link))
         locations.append({"path": relative.as_posix(), "present": present, "symlinked": symlinked, "missing": missing,
                           "changed": changed, "unexpected": unexpected,
-                          "identity": identity, "matchesCanonical": present and not unsafe and actual == expected,
+                          "identity": identity, "matchesCanonical": matches_canonical,
                           "unsafeSymlinks": unsafe})
     collision = installed > 1
     result: dict[str, object] = {

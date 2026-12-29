@@ -1171,3 +1171,194 @@ test('a ready handshake or newer disk event during apply never posts torn state 
     fsp.realpath = origRealpath;
   }
 });
+
+test('watcher events under a symlinked workspace root reach realpath targets of symlinked source files', async (t) => {
+  const os = require('node:os');
+  const real = helpers.tempRoot('mlview-ws-real-');
+  const link = path.join(os.tmpdir(), `mlview-ws-link-${process.pid}-${Date.now()}`);
+  try {
+    fs.symlinkSync(real, link, 'junction');
+    fs.writeFileSync(path.join(real, 'target.py'), 'fit()\n');
+    fs.symlinkSync('target.py', path.join(real, 'alias.py'));
+  } catch {
+    fs.rmSync(real, { recursive: true, force: true });
+    t.skip('symlinks are unavailable here');
+    return;
+  }
+  t.after(() => {
+    try { fs.unlinkSync(link); } catch { try { fs.rmdirSync(link); } catch { /* already gone */ } }
+    fs.rmSync(real, { recursive: true, force: true });
+  });
+  const verified = helpers.verify(helpers.workflow('alias.py'), { 'alias.py': 'fit()\n' });
+  const fixture = await helpers.openPanel({
+    root: real,
+    folder: link,
+    openPath: path.join(link, 'run.mlview.json'),
+    raw: verified,
+    files: {}
+  });
+  extra.push({ controller: fixture.controller });
+  assert.deepEqual(helpers.lastBanner(fixture.panel).codes, []);
+
+  // Edit the real target and fire the watcher using the workspace-spelled path (<link>/target.py).
+  fs.writeFileSync(path.join(real, 'target.py'), 'changed()\n');
+  await helpers.diskEvent(fixture.panel, 'change', path.join(link, 'target.py'));
+  assert.deepEqual(helpers.lastBanner(fixture.panel).codes, ['stale']);
+});
+
+test('foldersChanged clears an unverified baseline when switching owning folders so valid inner files are not marked stale', async () => {
+  const fixture = await openFixture({
+    raw: helpers.workflow('source.py'),
+    files: { 'source.py': 'fit()\n', 'sub/source.py': 'fit()\n# extra line in inner folder\n' },
+    artifactName: 'sub/run.mlview.json'
+  });
+  const { panel, root } = fixture;
+  assert.deepEqual(helpers.lastBanner(panel).codes, []);
+
+  const bannersBefore = helpers.banners(panel).length;
+  vscode.workspace.updateWorkspaceFolders(1, 0, { uri: vscode.Uri.file(path.join(root, 'sub')), name: 'sub' });
+  await helpers.waitFor(() => helpers.banners(panel).length > bannersBefore && !helpers.lastBanner(panel).codes.includes('checking'), 'revalidation after folder add did not finish');
+  assert.deepEqual(helpers.lastBanner(panel).codes, [], 'valid file under the new owning folder is not marked stale against the old folder baseline');
+});
+
+test('jumpTo only reports elsewhere when the cited file is still missing, not when a changed file now exists at the root', async () => {
+  const verified = helpers.verify(helpers.workflow('source.py'), { 'source.py': 'fit()\n' });
+  const fixture = await openFixture({
+    raw: verified,
+    files: { 'copy/source.py': 'fit()\n' },
+    artifactName: 'copy/run.mlview.json'
+  });
+  const { panel, root } = fixture;
+  assert.deepEqual(helpers.lastBanner(panel).codes, ['root-hint']);
+
+  // A different source.py now exists at the root before rootHint is recomputed: jump must report 'changed', not 'elsewhere'.
+  fs.writeFileSync(path.join(root, 'source.py'), 'changed()\n');
+  panel.fire({ v: 1, type: 'openLocation', evidenceId: 'e', requestId: 'jump-changed' });
+  await helpers.waitFor(() => helpers.results(panel).some(r => r.requestId === 'jump-changed'), 'openLocation result missing');
+  const res = helpers.results(panel).find(r => r.requestId === 'jump-changed');
+  assert.equal(res.outcome, 'blocked');
+  assert.equal(res.reason, 'changed');
+});
+
+test('foldersChanged clears stale citations and realToRel immediately when switching owning folders', async () => {
+  const fixture = await openFixture({
+    raw: helpers.workflow('source.py'),
+    files: { 'source.py': 'fit()\n', 'sub/placeholder.txt': 'x\n' },
+    artifactName: 'sub/run.mlview.json'
+  });
+  const { panel, root } = fixture;
+  const oldFile = path.join(root, 'source.py');
+  assert.ok((vscode.__recorded.contexts.get('mlview.citedFiles') || []).includes(oldFile));
+
+  // Add inner folder 'sub' which does NOT contain source.py, so revalidation will fail.
+  // Before and after failed revalidation, citations from the old folder must not resolve against 'sub/source.py'.
+  const bannersBefore = helpers.banners(panel).length;
+  vscode.workspace.updateWorkspaceFolders(1, 0, { uri: vscode.Uri.file(path.join(root, 'sub')), name: 'sub' });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(vscode.__recorded.contexts.get('mlview.citedFiles') || [], [], 'old-folder citations clear immediately on folder switch');
+  await helpers.waitFor(() => helpers.banners(panel).length > bannersBefore && !helpers.lastBanner(panel).codes.includes('checking'), 'post-switch revalidation did not finish');
+  assert.deepEqual(vscode.__recorded.contexts.get('mlview.citedFiles') || [], [], 'citedFiles stays empty after failed revalidation under new folder');
+});
+
+test('symlinked artifacts or parent directories resolving outside the workspace are rejected without reading', async (t) => {
+  const fsp = fs.promises;
+  const ws = await fsp.realpath(fs.mkdtempSync(path.join(os.tmpdir(), 'mlview-ws-contain-')));
+  const outside = await fsp.realpath(fs.mkdtempSync(path.join(os.tmpdir(), 'mlview-outside-')));
+  t.after(() => {
+    fs.rmSync(ws, { recursive: true, force: true });
+    fs.rmSync(outside, { recursive: true, force: true });
+  });
+  fs.writeFileSync(path.join(ws, 'source.py'), 'fit()\n');
+  fs.writeFileSync(path.join(outside, 'secret.json'), 'SECRET_TOKEN_NEVER_LEAK {{{ invalid json');
+  fs.writeFileSync(path.join(outside, 'valid.mlview.json'), JSON.stringify(workflow()));
+  fs.writeFileSync(path.join(ws, 'real.mlview.json'), JSON.stringify(workflow()));
+  const escapeFile = path.join(ws, 'escape.mlview.json');
+  const linkDir = path.join(ws, 'linkdir');
+  const intraAlias = path.join(ws, 'alias.mlview.json');
+  try {
+    fs.symlinkSync(path.join(outside, 'secret.json'), escapeFile);
+    fs.symlinkSync(outside, linkDir, 'junction');
+    fs.symlinkSync('real.mlview.json', intraAlias);
+  } catch {
+    t.skip('symlinks are unavailable here');
+    return;
+  }
+
+  let readCalls = 0;
+  const io = {
+    readArtifact: async (fsPath) => {
+      readCalls++;
+      return api.readArtifactFile(fsPath);
+    }
+  };
+
+  // 1. Direct symlink to outside file: rejected without reading or leaking parse snippets.
+  vscode.__reset();
+  vscode.__setWorkspaceFolders([ws]);
+  const c1 = new api.AuthoredDiagramController(context(), log(), undefined, io);
+  extra.push({ controller: c1 });
+  c1.register();
+  await c1.open(vscode.Uri.file(escapeFile));
+  const p1 = vscode.__recorded.panels.at(-1);
+  p1.fire({ v: 1, type: 'ready' });
+  await tick();
+  assert.equal(readCalls, 0, 'outside symlink target must never be read');
+  assert.equal(helpers.workflows(p1).length, 0);
+  assert.match(helpers.lastBanner(p1).message, /resolves outside the workspace folder/);
+  assert.doesNotMatch(helpers.lastBanner(p1).message, /SECRET_TOKEN_NEVER_LEAK/);
+
+  // 2. Artifact reached through symlinked directory pointing outside: rejected without reading.
+  await c1.open(vscode.Uri.file(path.join(linkDir, 'valid.mlview.json')));
+  const p2 = vscode.__recorded.panels.at(-1);
+  p2.fire({ v: 1, type: 'ready' });
+  await tick();
+  assert.equal(readCalls, 0, 'symlinked parent directory resolving outside must never be read');
+  assert.equal(helpers.workflows(p2).length, 0);
+  assert.match(helpers.lastBanner(p2).message, /resolves outside the workspace folder/);
+
+  // 3. Intra-workspace symlink still opens cleanly.
+  await c1.open(vscode.Uri.file(intraAlias));
+  const p3 = vscode.__recorded.panels.at(-1);
+  p3.fire({ v: 1, type: 'ready' });
+  await tick();
+  assert.equal(readCalls, 1, 'intra-workspace symlink is read once');
+  assert.equal(helpers.shownRevision(p3), 'r1');
+});
+
+test('readArtifactFile rejects a POSIX FIFO without blocking', { skip: process.platform === 'win32' }, async (t) => {
+  const { execFileSync } = require('node:child_process');
+  const dir = await fs.promises.realpath(fs.mkdtempSync(path.join(os.tmpdir(), 'mlview-fifo-art-')));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const fifo = path.join(dir, 'pipe.mlview.json');
+  execFileSync('mkfifo', [fifo]);
+  const read = await api.readArtifactFile(fifo);
+  assert.deepEqual(read, { kind: 'unreadable', detail: 'it is not a regular file' });
+});
+
+test('deleting and recreating an intra-workspace symlink target still triggers revalidation', async (t) => {
+  const root = await fs.promises.realpath(fs.mkdtempSync(path.join(os.tmpdir(), 'mlview-dangling-dep-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const target = path.join(root, 'target.py');
+  const alias = path.join(root, 'alias.py');
+  fs.writeFileSync(target, 'fit()\n');
+  try {
+    fs.symlinkSync('target.py', alias);
+  } catch {
+    t.skip('symlinks are unavailable here');
+    return;
+  }
+  const verified = helpers.verify(helpers.workflow('alias.py'), { 'alias.py': 'fit()\n' });
+  const fixture = await helpers.openPanel({ root, raw: verified, files: {} });
+  extra.push({ controller: fixture.controller });
+  assert.deepEqual(helpers.lastBanner(fixture.panel).codes, []);
+
+  // Delete the symlink target -> panel marks alias.py stale (missing), keeping target.py watched.
+  fs.unlinkSync(target);
+  await helpers.diskEvent(fixture.panel, 'delete', target);
+  assert.deepEqual(helpers.lastBanner(fixture.panel).codes, ['stale']);
+
+  // Recreate target.py -> watcher event on target.py revalidates and clears stale.
+  fs.writeFileSync(target, 'fit()\n');
+  await helpers.diskEvent(fixture.panel, 'create', target);
+  assert.deepEqual(helpers.lastBanner(fixture.panel).codes, [], 'recreating deleted symlink target revalidates panel');
+});

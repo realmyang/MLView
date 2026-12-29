@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { validateWorkflow, validateWorkflowStructure } = require('./harness').api;
+const { validateWorkflow, validateWorkflowStructure, quoteMatches, readSourceBytes, SourceReadError } = require('./harness').api;
 
 const fixtures = [];
 test.afterEach(() => {
@@ -442,4 +442,189 @@ test('workflow validator caps cited notebook JSON nesting depth at 500 levels', 
   const overLimit = await validateWorkflow(value, root);
   assert.equal(overLimit.value, undefined);
   assert.deepEqual(overLimit.issues, [{ path: '$.evidence[0].cell', message: 'does not resolve to a notebook cell' }]);
+});
+
+test('fingerprints preserve an own "__proto__" key for verified and baseline-tracked documents', async () => {
+  const root = fixture('mlview-proto-file-');
+  const protoPath = path.join(root, '__proto__');
+  fs.writeFileSync(protoPath, 'fit()\n');
+  const unverified = document('__proto__');
+  const first = await validateWorkflow(unverified, root);
+  assert.deepEqual(first.issues, []);
+  assert.equal(Object.prototype.hasOwnProperty.call(first.value.fingerprints, '__proto__'), true);
+  const initialHash = sha(Buffer.from('fit()\n'));
+  assert.equal(first.value.fingerprints['__proto__'], initialHash);
+
+  const verified = JSON.parse(JSON.stringify(unverified));
+  verified.verification = JSON.parse(`{"files":{"__proto__":${JSON.stringify(initialHash)}},"publishedAt":"2026-09-25T00:00:00Z"}`);
+  const checked = await validateWorkflow(verified, root);
+  assert.deepEqual(checked.issues, []);
+  assert.equal(Object.prototype.hasOwnProperty.call(checked.value.fingerprints, '__proto__'), true);
+  assert.deepStrictEqual(checked.value.fingerprints, verified.verification.files);
+
+  // Editing __proto__ marks the unverified document stale against its baseline rather than invalid.
+  fs.writeFileSync(protoPath, 'changed()\n');
+  const afterEdit = await validateWorkflow(unverified, root, { baseline: first.value.fingerprints });
+  assert.deepEqual(afterEdit.issues, []);
+  assert.deepEqual(afterEdit.value.stale.map(s => [s.rel, s.reason]), [['__proto__', 'changed']]);
+  assert.equal(afterEdit.value.fingerprints['__proto__'], sha(Buffer.from('changed()\n')));
+});
+
+test('a symlinked artifact targeting a single-link non-owned filename is still recognized as owned', async (t) => {
+  const root = await fs.promises.realpath(fixture('mlview-owned-symlink-'));
+  fs.writeFileSync(path.join(root, 'pipeline.py'), 'fit()\n');
+  const target = path.join(root, 'plain.json');
+  fs.writeFileSync(target, '{"artifact":true}\n');
+  const artifactLink = path.join(root, 'workflow.mlview.json');
+  try {
+    fs.symlinkSync('plain.json', artifactLink);
+  } catch {
+    t.skip('symlinks are unavailable here');
+    return;
+  }
+  const cited = document('plain.json');
+  cited.evidence[0].quote = '{"artifact":true}';
+  const citedResult = await validateWorkflow(cited, root, { ownedFiles: [artifactLink] });
+  assert.deepEqual(citedResult.issues, [{ path: '$.evidence[0].file', message: 'evidence must cite project files, not an MLView artifact, draft or installed MLView skill file' }]);
+
+  const listed = document();
+  listed.coverage.inspectedFiles.push('plain.json');
+  const listedResult = await validateWorkflow(listed, root, { ownedFiles: [artifactLink] });
+  assert.deepEqual(listedResult.issues, []);
+  assert.deepEqual(Object.keys(listedResult.value.fingerprints), ['pipeline.py']);
+});
+
+test('quoteMatches handles line-1 BOM and rejects wide-range mismatches without joining the full slice', () => {
+  assert.equal(quoteMatches('\ufefffit()', ['fit()', 'eval()'], 1, 1), true);
+  assert.equal(quoteMatches('fit()', ['\ufefffit()', 'eval()'], 1, 1), true);
+  assert.equal(quoteMatches('\ufeffeval()', ['fit()', 'eval()'], 2, 2), false);
+  assert.equal(quoteMatches('fit()\neval()', ['fit()', 'eval()'], 1, 2), true);
+  const many = Array.from({ length: 400000 }, () => 'a');
+  const started = Date.now();
+  for (let i = 0; i < 500; i++) {
+    assert.equal(quoteMatches('mismatch', many, 1, many.length), false);
+  }
+  assert.ok(Date.now() - started < 1000, 'wide-range quoteMatches rejected in O(1)');
+});
+
+test('validateWorkflow deduplicates multi-citation and inspected alias reads and readSourceBytes enforces bounded handle reads', async (t) => {
+  const root = await fs.promises.realpath(fixture('mlview-cache-bound-'));
+  const py = path.join(root, 'pipeline.py');
+  const nb = path.join(root, 'notes.ipynb');
+  const bin = path.join(root, 'weights.bin');
+  fs.writeFileSync(py, 'fit()\neval()\n');
+  fs.writeFileSync(nb, JSON.stringify({ cells: [{ source: ['a()\n'] }, { source: ['b()\n'] }] }));
+  fs.writeFileSync(bin, Buffer.from([0xff, 0xfe, 0x00, 0x01, 0x02]));
+  const pyAlias = path.join(root, 'alias.py');
+  const binAlias = path.join(root, 'weights_alias.bin');
+  try {
+    fs.symlinkSync('pipeline.py', pyAlias);
+    fs.symlinkSync('weights.bin', binAlias);
+  } catch {
+    t.skip('symlinks are unavailable here');
+    return;
+  }
+
+  const doc = document('pipeline.py');
+  doc.evidence = [
+    { id: 'e1', file: 'pipeline.py', line: 1, endLine: 1, quote: 'fit()' },
+    { id: 'e2', file: 'pipeline.py', line: 2, endLine: 2, quote: 'eval()' },
+    { id: 'e3', file: 'notes.ipynb', cell: 0, line: 1, endLine: 1, quote: 'a()' },
+    { id: 'e4', file: 'notes.ipynb', cell: 1, line: 1, endLine: 1, quote: 'b()' }
+  ];
+  doc.nodes[0].evidence = ['e1', 'e2', 'e3', 'e4'];
+  doc.coverage.inspectedFiles = ['pipeline.py', 'alias.py', 'notes.ipynb', 'weights.bin', 'weights_alias.bin'];
+
+  const counts = new Map();
+  const trackingRead = async (absPath, limit) => {
+    const real = await fs.promises.realpath(absPath);
+    counts.set(real, (counts.get(real) || 0) + 1);
+    return readSourceBytes(absPath, limit);
+  };
+  const res = await validateWorkflow(doc, root, { readBytes: trackingRead });
+  assert.deepEqual(res.issues, []);
+  assert.equal(counts.get(py), 1, 'multiply-cited source and its inspected alias read once');
+  assert.equal(counts.get(nb), 1, 'multiply-cited notebook read once');
+  assert.equal(counts.get(bin), 1, 'binary inspected file and its symlink alias read once');
+  assert.equal(res.value.fingerprints['pipeline.py'], sha(fs.readFileSync(py)));
+  assert.equal(res.value.fingerprints['alias.py'], sha(fs.readFileSync(py)));
+  assert.equal(res.value.fingerprints['weights.bin'], sha(fs.readFileSync(bin)));
+  assert.equal(res.value.fingerprints['weights_alias.bin'], sha(fs.readFileSync(bin)));
+  assert.equal(res.value.fingerprints['notes.ipynb'], sha(fs.readFileSync(nb)));
+
+  // Bounded handle reader rejects files larger than limit and directories.
+  await assert.rejects(() => readSourceBytes(py, 4), (err) => err instanceof SourceReadError && err.reason === 'too-large');
+  await assert.rejects(() => readSourceBytes(root, 1024), (err) => err instanceof SourceReadError && err.reason === 'not-regular');
+  const raw = await readSourceBytes(py, 1024);
+  assert.equal(Buffer.from(raw).toString('utf8'), 'fit()\neval()\n');
+});
+
+test('validateWorkflow maps non-ENOENT realpath errors to unreadable instead of missing', async () => {
+  const root = await fs.promises.realpath(fixture('mlview-realpath-err-'));
+  fs.writeFileSync(path.join(root, 'ok.py'), 'fit()\n');
+  const origRealpath = fs.promises.realpath;
+  const errWith = (code) => Object.assign(new Error(code), { code });
+  fs.promises.realpath = async (target, ...rest) => {
+    const base = path.basename(String(target));
+    if (base === 'locked.py') throw errWith('EACCES');
+    if (base === 'loop.py') throw errWith('ELOOP');
+    return origRealpath.call(fs.promises, target, ...rest);
+  };
+  try {
+    // 1. Draft (unverified): EACCES / ELOOP report 'cannot be read'; ENOENT reports 'does not exist'.
+    const draft = document('locked.py');
+    draft.evidence.push({ id: 'e2', file: 'gone.py', line: 1, endLine: 1, quote: 'x' });
+    draft.nodes[0].evidence = ['e1', 'e2'];
+    draft.coverage.inspectedFiles = ['loop.py', 'missing_insp.py'];
+    const draftRes = await validateWorkflow(draft, root);
+    assert.deepEqual(draftRes.issues, [
+      { path: '$.evidence[0].file', message: 'cannot be read' },
+      { path: '$.evidence[1].file', message: 'does not exist' },
+      { path: '$.coverage.inspectedFiles[0]', message: 'loop.py cannot be read' },
+      { path: '$.coverage.inspectedFiles[1]', message: 'missing_insp.py does not exist' }
+    ]);
+
+    // 2. Verified: EACCES / ELOOP mark stale as 'unreadable'; ENOENT marks 'missing'.
+    const verified = document('locked.py');
+    verified.evidence.push({ id: 'e2', file: 'gone.py', line: 1, endLine: 1, quote: 'x' });
+    verified.nodes[0].evidence = ['e1', 'e2'];
+    verified.coverage.inspectedFiles = ['loop.py', 'missing_insp.py'];
+    const h0 = sha(Buffer.from('fit()\n'));
+    verified.verification = {
+      files: { 'locked.py': h0, 'gone.py': h0, 'loop.py': h0, 'missing_insp.py': h0 },
+      publishedAt: '2026-09-25T00:00:00Z'
+    };
+    const verRes = await validateWorkflow(verified, root);
+    assert.deepEqual(verRes.issues, []);
+    assert.deepEqual(verRes.value.stale.map((s) => [s.rel, s.reason]), [
+      ['gone.py', 'missing'],
+      ['locked.py', 'unreadable'],
+      ['loop.py', 'unreadable'],
+      ['missing_insp.py', 'missing']
+    ]);
+  } finally {
+    fs.promises.realpath = origRealpath;
+  }
+});
+
+test('readSourceBytes and validateWorkflow reject a POSIX FIFO without blocking', { skip: process.platform === 'win32' }, async () => {
+  const { execFileSync } = require('node:child_process');
+  const root = await fs.promises.realpath(fixture('mlview-fifo-src-'));
+  const fifo = path.join(root, 'pipe.py');
+  execFileSync('mkfifo', [fifo]);
+  fs.writeFileSync(path.join(root, 'ok.py'), 'fit()\n');
+
+  await assert.rejects(
+    () => readSourceBytes(fifo, 1024),
+    (err) => err instanceof SourceReadError && err.reason === 'not-regular'
+  );
+
+  const cited = document('pipe.py');
+  const citedRes = await validateWorkflow(cited, root);
+  assert.deepEqual(citedRes.issues, [{ path: '$.evidence[0].file', message: 'must identify a regular file' }]);
+
+  const inspected = document('ok.py');
+  inspected.coverage.inspectedFiles = ['ok.py', 'pipe.py'];
+  const inspectedRes = await validateWorkflow(inspected, root);
+  assert.deepEqual(inspectedRes.issues, [{ path: '$.coverage.inspectedFiles[1]', message: 'pipe.py must identify a regular file' }]);
 });

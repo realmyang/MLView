@@ -196,3 +196,37 @@ test('a non-string selection kind is refused', async () => {
   }
   assert.equal(vscode.__recorded.clipboardWrites.length, 0);
 });
+
+test('foldersChanged updates artifact spelling when a case-variant inner folder is added', async (t) => {
+  const base = h.tempRoot('mlview-folder-case-');
+  fixtures.push({ root: base });
+  const root = path.join(base, 'proj');
+  const subDir = path.join(root, 'Sub');
+  fs.mkdirSync(subDir, { recursive: true });
+  if (!fs.existsSync(path.join(root, 'sub'))) {
+    t.skip('this file system is case-sensitive');
+    return;
+  }
+  const variant = path.join(root, 'sub', 'run.mlview.json');
+  const fixture = await open({
+    root,
+    openPath: variant,
+    files: { 'source.py': 'fit()\n', 'Sub/source.py': 'fit()\n' },
+    artifactName: 'Sub/run.mlview.json'
+  });
+  const { panel, controller } = fixture;
+  assert.equal(h.shownRevision(panel), 'r1');
+
+  const bannersBefore = h.banners(panel).length;
+  vscode.workspace.updateWorkspaceFolders(1, 0, { uri: vscode.Uri.file(subDir), name: 'Sub' });
+  await h.waitFor(() => h.banners(panel).length > bannersBefore && !h.lastBanner(panel).codes.includes('checking'), 'revalidation after folder add did not finish');
+
+  panel.fire({ v: 1, type: 'refineWorkflow', revisionId: 'r1', intent: 'expand' });
+  await h.waitFor(() => vscode.__recorded.clipboardWrites.length === 1, 'prompt not copied');
+  assert.match(vscode.__recorded.clipboardWrites[0], /^Artifact: "run\.mlview\.json"$/m);
+  assert.doesNotMatch(vscode.__recorded.clipboardWrites[0], /\.\.\/sub\/run\.mlview\.json/);
+
+  const panelsBefore = vscode.__recorded.panels.length;
+  await controller.open(vscode.Uri.file(path.join(subDir, 'run.mlview.json')));
+  assert.equal(vscode.__recorded.panels.length, panelsBefore, 'reopening under the new folder spelling reuses the existing panel');
+});

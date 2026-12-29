@@ -2,6 +2,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -198,7 +199,8 @@ class InstallerTests(unittest.TestCase):
 
     def test_rejects_nonportable_destination_syntax(self):
         with tempfile.TemporaryDirectory() as temp:
-            for destination in (".", ".agents//skills/mlview", r".agents\skills\mlview", "a\x00b", "C:skills/mlview", "/abs/mlview"):
+            for destination in (".", ".agents//skills/mlview", r".agents\skills\mlview", "a\x00b",
+                                "C:skills/mlview", "sub/C:mlview", "a/C:../mlview", "/abs/mlview"):
                 with self.subTest(destination=destination), self.assertRaises(ValueError):
                     installer.install(Path(temp), destination)
 
@@ -359,6 +361,113 @@ class InstallerTests(unittest.TestCase):
             report, ok = installer.doctor(Path(temp))
             self.assertFalse(ok)
             self.assertFalse(report["collision"])
+
+    def test_install_and_doctor_reject_directory_links_and_require_exact_bundle(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            target = root / installer.install(root)
+            refs = (target / "references").resolve()
+            with mock.patch.object(installer, "is_link", side_effect=lambda p: p == refs):
+                with self.assertRaisesRegex(ValueError, "must not contain symlinks"):
+                    installer.install(root, force=True)
+                report, ok = installer.doctor(root)
+                self.assertFalse(ok)
+                self.assertTrue(report["locations"][0]["unsafeSymlinks"])
+                self.assertFalse(report["locations"][0]["matchesCanonical"])
+
+            real_canonical = installer.canonical_files
+            def omit_one(source=None):
+                files = real_canonical(source)
+                if source == target.resolve():
+                    files.pop("scripts/artifact.py", None)
+                return files
+            with mock.patch.object(installer, "canonical_files", side_effect=omit_one):
+                report, ok = installer.doctor(root)
+                self.assertFalse(ok)
+                self.assertFalse(report["locations"][0]["matchesCanonical"])
+                self.assertEqual(["scripts/artifact.py"], report["locations"][0]["missing"])
+
+    def test_doctor_reports_dangling_unused_location_link_and_case_mismatched_filename(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            target = root / installer.install(root)
+            # Dangling symlink on the unused .claude layout still reports link remediation.
+            try:
+                (root / ".claude").symlink_to(root / "does-not-exist", target_is_directory=True)
+            except OSError as exc:
+                self.skipTest(f"symlink creation unavailable: {exc}")
+            report, ok = installer.doctor(root)
+            self.assertFalse(ok)
+            self.assertEqual([".claude is a symbolic link; MLView installs only real directories. "
+                              "Remove the link (not its target), then run install_skill.py."], report["remediation"])
+            (root / ".claude").unlink()
+
+            # Case-mismatched filename in actual bundle reports the canonical name as missing.
+            real_canonical = installer.canonical_files
+            def wrong_case(source=None):
+                files = real_canonical(source)
+                if source == target.resolve():
+                    files["skill.md"] = files.pop("SKILL.md")
+                return files
+            with mock.patch.object(installer, "canonical_files", side_effect=wrong_case):
+                report, ok = installer.doctor(root)
+                self.assertFalse(ok)
+                self.assertEqual(["SKILL.md"], report["locations"][0]["missing"])
+                self.assertEqual(["skill.md"], report["locations"][0]["unexpected"])
+
+    def test_doctor_reports_linked_subdirectory_files_as_missing_with_link_remediation(self):
+        with tempfile.TemporaryDirectory() as temp, tempfile.TemporaryDirectory() as outside:
+            root = Path(temp)
+            target = root / installer.install(root)
+            external_refs = Path(outside) / "references"
+            shutil.move(str(target / "references"), str(external_refs))
+            try:
+                (target / "references").symlink_to(external_refs, target_is_directory=True)
+            except OSError as exc:
+                self.skipTest(f"symlink creation unavailable: {exc}")
+            report, ok = installer.doctor(root)
+            self.assertFalse(ok)
+            location = report["locations"][0]
+            self.assertTrue(location["unsafeSymlinks"])
+            ref_files = sorted(name for name in installer.canonical_files(installer.SOURCE) if name.startswith("references/"))
+            self.assertTrue(ref_files)
+            for name in ref_files:
+                self.assertIn(name, location["missing"])
+            self.assertEqual([
+                ".agents/skills/mlview/references is a symbolic link; MLView installs only real directories. "
+                "Remove the link (not its target), then run install_skill.py."
+            ], report["remediation"])
+
+    @unittest.skipUnless(os.name == "nt", "NTFS directory junctions are Windows-only")
+    def test_windows_junctions_are_refused_by_install_and_doctor(self):
+        with tempfile.TemporaryDirectory() as temp, tempfile.TemporaryDirectory() as outside:
+            root = Path(temp)
+            outside_dir = Path(outside)
+            target = root / ".agents/skills/mlview"
+            target.mkdir(parents=True)
+            refs = target / "references"
+            scripts = target / "scripts"
+            outside_scripts = outside_dir / "scripts"
+            outside_scripts.mkdir()
+            (outside_scripts / "artifact.py").write_text("# tampered\n", encoding="utf-8")
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(refs), str(outside_dir)], check=True, capture_output=True)
+            try:
+                with self.assertRaisesRegex(ValueError, "must not contain symlinks"):
+                    installer.install(root)
+                self.assertEqual(["scripts"], [p.name for p in outside_dir.iterdir()])
+                report, ok = installer.doctor(root)
+                self.assertFalse(ok)
+                self.assertTrue(report["locations"][0]["unsafeSymlinks"])
+            finally:
+                os.rmdir(refs)
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(scripts), str(outside_scripts)], check=True, capture_output=True)
+            try:
+                report, ok = installer.doctor(root)
+                self.assertFalse(ok)
+                self.assertTrue(report["locations"][0]["unsafeSymlinks"])
+                self.assertFalse(report["locations"][0]["matchesCanonical"])
+            finally:
+                os.rmdir(scripts)
 
 
 if __name__ == "__main__": unittest.main()

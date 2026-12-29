@@ -267,6 +267,42 @@ class QuoteMismatchTests(HelperCase):
         doc["evidence"][0]["quote"] = "def train(model, data):"
         self.assertEqual(["unexpected_cell"], [e["code"] for e in self.errors(doc)])
 
+    def test_wide_range_and_huge_line_mismatches_stay_fast_and_exact(self):
+        # Many wide-range mismatches across a 200,000-line file must not join the full slice per record.
+        line_count = 200_000
+        self.write("many.txt", "a\n" * line_count)
+        evidence = [{"id": f"ev{i}", "file": "many.txt", "line": 1, "endLine": line_count, "quote": "mismatch"} for i in range(200)]
+        nodes = [node("n0", evidence=tuple(f"ev{i}" for i in range(100))), node("n1", evidence=tuple(f"ev{i}" for i in range(100, 200)))]
+        doc = document(evidence, nodes=nodes, inspected=("many.txt",))
+        started = time.perf_counter()
+        errors = self.errors(doc)
+        elapsed = time.perf_counter() - started
+        self.assertEqual(200, len(errors))
+        self.assertTrue(all(e["code"] == "quote_mismatch" for e in errors))
+        self.assertEqual(line_count, errors[0]["differingLines"])
+        self.assertEqual({"rangeLine": 1, "line": 1, "column": 1, "startColumn": 1, "quote": "mismatch", "cited": "a"}, errors[0]["difference"])
+        self.assertLess(elapsed, 3, f"wide-range validate took {elapsed:.2f}s")
+
+        # Single multi-megabyte whitespace-delimited line cited across 200 mismatching records.
+        self.write("huge.txt", "x " * 1_000_000)
+        huge_ev = [{"id": f"hv{i}", "file": "huge.txt", "line": 1, "endLine": 1, "quote": "y"} for i in range(200)]
+        huge_nodes = [node("n0", evidence=tuple(f"hv{i}" for i in range(100))), node("n1", evidence=tuple(f"hv{i}" for i in range(100, 200)))]
+        doc2 = document(huge_ev, nodes=huge_nodes, inspected=("huge.txt",))
+        started = time.perf_counter()
+        errors2 = self.errors(doc2)
+        elapsed2 = time.perf_counter() - started
+        self.assertEqual(200, len(errors2))
+        self.assertEqual(1, errors2[0]["differingLines"])
+        self.assertEqual(1, errors2[0]["difference"]["column"])
+        self.assertLess(elapsed2, 3, f"huge-line validate took {elapsed2:.2f}s")
+
+        # Normal-sized whitespace and partial-quote hints still appear unchanged.
+        self.write("small.py", "def f():\n    return 1\n")
+        ws_err = self.mismatch(document([{"id": "ev", "file": "small.py", "line": 1, "endLine": 2, "quote": "def f():\n  return 1"}], inspected=("small.py",)))
+        self.assertIn("Only whitespace differs", ws_err["message"])
+        part_err = self.mismatch(document([{"id": "ev", "file": "small.py", "line": 1, "endLine": 2, "quote": "return 1"}], inspected=("small.py",)))
+        self.assertIn("only part of the cited lines", part_err["message"])
+
 
 class ReferenceDetailTests(HelperCase):
     def test_unknown_references_name_the_value_and_index(self):

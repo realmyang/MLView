@@ -42,20 +42,26 @@ export interface SearchListView {
   onShowMore(): void;
 }
 
-export function renderSearchResults(list: HTMLElement, input: HTMLInputElement, view: SearchListView): void {
+export function renderSearchResults(container: HTMLElement, input: HTMLInputElement, view: SearchListView): void {
   const { query, result, cursor, onPick } = view;
   const hits = result.hits;
-  clear(list);
+  const listId = input.getAttribute('aria-controls') || container.id || 'mlv-search-results';
+  clear(container);
+  const list = add(container, el('ul', 'mlv-search__list'));
+  list.id = listId;
+  list.setAttribute('role', 'listbox');
+  list.setAttribute('aria-label', 'Search results');
   if (!query) {
-    list.hidden = true;
+    container.hidden = true;
     input.setAttribute('aria-expanded', 'false');
     input.removeAttribute('aria-activedescendant');
     return;
   }
-  list.hidden = false;
+  container.hidden = false;
   input.setAttribute('aria-expanded', 'true');
   if (!hits.length) {
-    add(list, el('li', 'mlv-result__empty', 'No matches'));
+    const empty = add(list, el('li', 'mlv-result__empty', 'No matches'));
+    empty.setAttribute('role', 'presentation');
     input.removeAttribute('aria-activedescendant');
     return;
   }
@@ -91,11 +97,10 @@ export function renderSearchResults(list: HTMLElement, input: HTMLInputElement, 
     li.appendChild(row);
   });
 
-  // A cut list says so: the foot gives how many of how many hits are shown, and
-  // Show more raises the budget. A search box that drops hits silently misleads.
+  // A cut list says so: the foot sits outside the listbox so "Show more" is not an invalid
+  // listbox child, while still visually part of the search dropdown.
   if (result.truncated) {
-    const foot = add(list, el('li', 'mlv-result__foot'));
-    foot.setAttribute('role', 'presentation');
+    const foot = add(container, el('div', 'mlv-result__foot'));
     foot.setAttribute('data-search-truncated', String(result.total));
     add(foot, el('span', '', 'showing ' + hits.length + ' of ' + result.total));
     const more = button('mlv-link mlv-link--inline', 'Show more', 'Show more search results');

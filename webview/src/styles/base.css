@@ -118,8 +118,8 @@ html.mlv-fills-page > body > .mlv-root {
 }
 
 .mlv-btn--primary:hover {
-  background: var(--mlv-accent-solid);
-  filter: brightness(1.08);
+  background: color-mix(in srgb, var(--mlv-accent-solid) 86%, #000000);
+  border-color: color-mix(in srgb, var(--mlv-accent-solid) 86%, #000000);
 }
 
 /* In high contrast the accent is the background colour; the theme's button border draws the edge. */

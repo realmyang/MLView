@@ -310,6 +310,18 @@ test('overview geometry is pure: the same input and size give the same picture, 
   assert.equal(JSON.stringify(input), before);
 });
 
+test('overview geometry: narrow canvases never emit negative header widths or clip jump brackets', async () => {
+  const m = await source();
+  const input = await inputFor(linkDoc());
+  for (const w of [180, 100, 20]) {
+    const L = m.phaseOverviewLayout(input, w, 400);
+    assert.ok(L.header.w >= 0, `width ${w}: header.w must be non-negative`);
+    for (const b of L.brackets) {
+      assert.ok(b.x + m.BRACKET_TAIL <= L.width, `width ${w}: bracket at ${b.x} + tail ${m.BRACKET_TAIL} exceeds layout width ${L.width}`);
+    }
+  }
+});
+
 test('phasePlan: a phase at reading size, its lane and left channel fitted when they fit at 0.75 or more, never above 0.9', async () => {
   const { phasePlan, READABLE_ZOOM } = await source();
   const frame = { width: 1200, height: 2000, channelW: 40, lanes: [0, 1, 2].map((i) => ({ x: 72, y: 32 + i * 640, w: 1000, h: 600 })) };
@@ -934,3 +946,100 @@ for (const [name, opts] of PANELS) {
     });
   }
 }
+
+test('Enter and Space on the Phase Overview Back button close the overview without navigating into a phase', async () => {
+  const ctx = await mount(shapedWorkflow(SHAPE_79_CLAIMS), { width: 1440, height: 900, reduce: true });
+  try {
+    const before = vpOf(ctx);
+    for (const key of ['Enter', ' ']) {
+      ctx.app.toggleOverview();
+      assert.equal(ctx.app.view.overviewOpen, true);
+      // Move active block away from phase 0 so navigating into it would change the viewport.
+      press(ctx, 'ArrowRight', {}, ctx.document.activeElement);
+      const backBtn = $(ctx, '.mlv-overview__back');
+      assert.ok(backBtn);
+      backBtn.focus();
+      press(ctx, key, {}, backBtn);
+      assert.equal(ctx.app.view.overviewOpen, false, `${JSON.stringify(key)} on Back closes overview`);
+      assert.ok(sameVp(vpOf(ctx), before), `${JSON.stringify(key)} on Back preserves viewport without jumping`);
+    }
+  } finally {
+    ctx.app.destroy();
+  }
+});
+
+test('diagram-acting UI triggers close Phase Overview while severity filters keep it open', async () => {
+  const doc = shapedWorkflow(SHAPE_79_CLAIMS);
+  const prev = shapedWorkflow(SHAPE_79_CLAIMS);
+  prev.revision = { id: 'r0' };
+  doc.revision = { id: 'r1', parent: 'r0' };
+  doc.nodes[0].label = doc.nodes[0].label + ' (updated)';
+  const ctx = await mount(prev, { width: 1440, height: 900, reduce: true });
+  try {
+    ctx.bridge.send({ v: 1, type: 'workflow', document: doc, previous: prev });
+    const openOv = () => {
+      if (!ctx.app.view.overviewOpen) ctx.app.toggleOverview();
+      assert.equal(ctx.app.view.overviewOpen, true, 'precondition: Phase Overview open');
+    };
+
+    // 1. Search hit activation closes Phase Overview.
+    openOv();
+    ctx.app.activateHit({ kind: 'node', id: doc.nodes[0].id });
+    assert.equal(ctx.app.view.overviewOpen, false, 'search hit closes overview');
+
+    // 2. Header Review button closes Phase Overview.
+    openOv();
+    $(ctx, '.mlv-header .mlv-btn--review, [data-review="1"]')?.click() ?? ctx.app.walk.toggle();
+    if (!ctx.app.walk.active) ctx.app.walk.start('all');
+    assert.equal(ctx.app.view.overviewOpen, false, 'starting review walk closes overview');
+    ctx.app.walk.stop();
+
+    // 3. Findings list click, Outline click, About change link click close Phase Overview.
+    ctx.app.setRailTab('issues');
+    openOv();
+    $(ctx, '.mlv-issue[role="option"]').click();
+    assert.equal(ctx.app.view.overviewOpen, false, 'Findings click closes overview');
+
+    ctx.app.setRailTab('outline');
+    openOv();
+    $(ctx, '[data-outline-id] > .mlv-outline__row').click();
+    assert.equal(ctx.app.view.overviewOpen, false, 'Outline click closes overview');
+
+    ctx.app.showAbout();
+    openOv();
+    $(ctx, '.mlv-about__changelink').click();
+    assert.equal(ctx.app.view.overviewOpen, false, 'About change link closes overview');
+
+    // 4. Host notice "Review affected claims" closes Phase Overview.
+    const file = doc.evidence[0].file;
+    ctx.bridge.send({ v: 1, type: 'stale', files: [{ path: file, reason: 'changed' }] });
+    ctx.bridge.send({ v: 1, type: 'workflowError', message: `${file} changed.`, codes: ['stale'] });
+    openOv();
+    $(ctx, '.mlv-hostnotice button:not([hidden])').click();
+    assert.equal(ctx.app.view.overviewOpen, false, 'HostNotice Review affected closes overview');
+    ctx.app.walk.stop();
+
+    // 5. Fit whole diagram, Zoom to selection, and status bar Zoom in close Phase Overview.
+    ctx.app.select({ kind: 'node', id: doc.nodes[0].id });
+    openOv();
+    $(ctx, '.mlv-btn--more').click();
+    $(ctx, '[data-more-item="fit"]').click();
+    assert.equal(ctx.app.view.overviewOpen, false, 'Fit the whole diagram closes overview');
+
+    openOv();
+    $(ctx, '.mlv-btn--more').click();
+    $(ctx, '[data-more-item="zoomsel"]').click();
+    assert.equal(ctx.app.view.overviewOpen, false, 'Zoom to selection closes overview');
+
+    openOv();
+    $(ctx, '.mlv-zoom__btn[aria-label="Zoom in"]').click();
+    assert.equal(ctx.app.view.overviewOpen, false, 'status bar Zoom in closes overview');
+
+    // 6. Toggling a severity filter chip keeps Phase Overview open.
+    openOv();
+    $(ctx, '.mlv-chip--sev[data-severity="high"]').click();
+    assert.equal(ctx.app.view.overviewOpen, true, 'severity filter toggle keeps overview open');
+  } finally {
+    ctx.app.destroy();
+  }
+});

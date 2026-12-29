@@ -157,8 +157,17 @@ export function splitLines(text: string): string[] {
 export function quoteMatches(quote: string, lines: readonly string[], line: number, endLine: number): boolean {
     if (line < 1 || endLine < line || endLine > lines.length)
         return false;
-    const expected = lines.slice(line - 1, endLine).join('\n');
-    return line === 1 ? stripBom(quote) === stripBom(expected) : quote === expected;
+    const citedCount = endLine - line + 1;
+    const q = line === 1 ? stripBom(quote) : quote;
+    const quoteLines = q.split('\n');
+    if (quoteLines.length !== citedCount)
+        return false;
+    for (let i = 0; i < citedCount; i++) {
+        const cited = line === 1 && i === 0 ? stripBom(lines[0]!) : lines[line - 1 + i]!;
+        if (quoteLines[i] !== cited)
+            return false;
+    }
+    return true;
 }
 /**
  * True when `value` has more than `maximum` Unicode code points, the unit the helper (Python len)
@@ -186,29 +195,64 @@ function readFailure(error: unknown): ReadFailure {
         return error.reason;
     return (error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT' ? 'missing' : 'unreadable';
 }
-/** Default reader: a regular file no larger than `limit`, read as raw bytes. */
+/** Default reader: a regular file no larger than `limit`, read as raw bytes from one open handle. */
 export async function readSourceBytes(absolutePath: string, limit: number): Promise<Uint8Array> {
-    let stat: Awaited<ReturnType<typeof fs.stat>>;
+    let handle: Awaited<ReturnType<typeof fs.open>>;
     try {
-        stat = await fs.stat(absolutePath);
+        const flags = process.platform === 'win32' ? 'r' : (fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
+        handle = await fs.open(absolutePath, flags);
     }
     catch (error) {
+        const code = (error as NodeJS.ErrnoException | undefined)?.code;
+        if (code === 'EISDIR' || code === 'ENXIO' || code === 'EOPNOTSUPP')
+            throw new SourceReadError('not-regular');
+        if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+            try {
+                if (!(await fs.stat(absolutePath)).isFile())
+                    throw new SourceReadError('not-regular');
+            }
+            catch (statError) {
+                if (statError instanceof SourceReadError)
+                    throw statError;
+            }
+        }
         throw new SourceReadError(readFailure(error));
     }
-    if (!stat.isFile())
-        throw new SourceReadError('not-regular');
-    if (stat.size > limit)
-        throw new SourceReadError('too-large');
-    let bytes: Buffer;
     try {
-        bytes = await fs.readFile(absolutePath);
+        const stat = await handle.stat();
+        if (!stat.isFile())
+            throw new SourceReadError('not-regular');
+        if (stat.size > limit)
+            throw new SourceReadError('too-large');
+        const capacity = Math.max(1, limit + 1);
+        let target = new Uint8Array(Math.min(Math.max(stat.size + 1, 1), capacity));
+        let total = 0;
+        while (total < capacity) {
+            if (total === target.length) {
+                const grown = new Uint8Array(Math.min(Math.max(target.length * 2, 4096), capacity));
+                grown.set(target.subarray(0, total));
+                target = grown;
+            }
+            const { bytesRead } = await handle.read(target, total, target.length - total, null);
+            if (bytesRead === 0)
+                break;
+            total += bytesRead;
+        }
+        if (total > limit)
+            throw new SourceReadError('too-large');
+        return target.subarray(0, total);
     }
     catch (error) {
+        if (error instanceof SourceReadError)
+            throw error;
+        const code = (error as NodeJS.ErrnoException | undefined)?.code;
+        if (code === 'EISDIR')
+            throw new SourceReadError('not-regular');
         throw new SourceReadError(readFailure(error));
     }
-    if (bytes.length > limit)
-        throw new SourceReadError('too-large');
-    return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    finally {
+        await handle.close().catch(() => undefined);
+    }
 }
 const BASIS = new Set(['observed', 'inferred', 'unresolved']);
 const HOSTS = new Set(['copilot', 'codex', 'claude-code', 'unknown']);
@@ -600,12 +644,12 @@ function unpairedSurrogates(raw: unknown, issues: ValidationIssue[]): void {
 }
 /**
  * "dev:ino" of an existing file (bigint, so large NTFS file ids stay exact); undefined when unknown
- * or 0, and, with `linkedOnly`, when the file has a single hard link.
+ * or 0.
  */
-async function fileIdentity(file: string, linkedOnly = false): Promise<string | undefined> {
+async function fileIdentity(file: string): Promise<string | undefined> {
     try {
         const info = await fs.stat(file, { bigint: true });
-        return info.ino && (!linkedOnly || info.nlink > 1n) ? `${info.dev}:${info.ino}` : undefined;
+        return info.ino ? `${info.dev}:${info.ino}` : undefined;
     }
     catch {
         return undefined;
@@ -670,7 +714,7 @@ export async function validateWorkflow(raw: unknown, root: string, options: Vali
     const realRoot = await fs.realpath(root);
     const files = new Set<string>();
     const staleByRel = new Map<string, StaleFile>();
-    const fingerprints: Record<string, string> = {};
+    const fingerprints = new Map<string, string>();
     const verified = !!doc.verification;
     const published = doc.verification?.files ?? {};
     const baseline = options.baseline;
@@ -683,30 +727,40 @@ export async function validateWorkflow(raw: unknown, root: string, options: Vali
         if (!staleByRel.has(rel))
             staleByRel.set(rel, real ? { rel, real, reason } : { rel, reason });
     };
-    // Evidence commonly cites several ranges in one file: read, hash and decode each file once.
-    type Loaded = { ok: true; hash: string; bytes: Uint8Array; text?: string | null; lines?: string[]; notebook?: { value: unknown } } | { ok: false; reason: ReadFailure };
+    // Evidence commonly cites several ranges in one file: read, hash and decode each file once,
+    // releasing raw bytes and intermediate text as soon as parsed lines or notebook data exist.
+    type Loaded = { ok: true; hash: string; bytes?: Uint8Array; text?: string | null; lines?: string[]; notebook?: { value: unknown } } | { ok: false; reason: ReadFailure };
     const cache = new Map<string, Promise<Loaded>>();
-    const load = (real: string): Promise<Loaded> => {
+    const load = (real: string, hashOnly = false): Promise<Loaded> => {
         let entry = cache.get(real);
         if (!entry) {
-            entry = readBytes(real, MAX_SOURCE_BYTES).then((bytes): Loaded => bytes.length > MAX_SOURCE_BYTES
-                ? { ok: false, reason: 'too-large' }
-                : { ok: true, bytes, hash: crypto.createHash('sha256').update(bytes).digest('hex') }, (error): Loaded => ({ ok: false, reason: readFailure(error) }));
+            entry = readBytes(real, MAX_SOURCE_BYTES).then((bytes): Loaded => {
+                if (bytes.length > MAX_SOURCE_BYTES)
+                    return { ok: false, reason: 'too-large' };
+                const hash = crypto.createHash('sha256').update(bytes).digest('hex');
+                return hashOnly ? { ok: true, hash } : { ok: true, hash, bytes };
+            }, (error): Loaded => ({ ok: false, reason: readFailure(error) }));
             cache.set(real, entry);
         }
         return entry;
     };
     const textOf = (loaded: Extract<Loaded, { ok: true }>): string | null => {
-        if (loaded.text === undefined)
-            loaded.text = decodeSourceText(loaded.bytes) ?? null;
+        if (loaded.text === undefined) {
+            loaded.text = loaded.bytes !== undefined ? (decodeSourceText(loaded.bytes) ?? null) : null;
+            loaded.bytes = undefined;
+        }
         return loaded.text;
+    };
+    const realpathFailure = (error: unknown): 'missing' | 'unreadable' => {
+        const code = (error as NodeJS.ErrnoException | undefined)?.code;
+        return code === 'ENOENT' || code === 'ENOTDIR' ? 'missing' : 'unreadable';
     };
     const staleReason = (failure: ReadFailure): StaleReason => failure === 'missing' ? 'missing' : failure === 'too-large' ? 'too-large' : 'unreadable';
     const rootPrefix = realRoot.endsWith(path.sep) ? realRoot : realRoot + path.sep;
     const contained = (value: string): boolean => value === realRoot || value.startsWith(rootPrefix);
-    // realpath already resolves symlinks and canonicalises letter case (macOS, Windows), so only
-    // an owned file with more than one hard link can be reached under an unowned real name.
-    const ownedIds = new Set((await Promise.all((options.ownedFiles ?? []).map(file => fileIdentity(file, true)))).filter((id): id is string => id !== undefined));
+    // Compare owned files by device/inode identity so a symlinked artifact pointing to a
+    // non-owned filename is recognized even when the target has a single hard link.
+    const ownedIds = new Set((await Promise.all((options.ownedFiles ?? []).map(file => fileIdentity(file)))).filter((id): id is string => id !== undefined));
     /**
      * A tracked path that is not owned as written but reaches an MLView file: its realpath is owned
      * (a symlink into .mlview/, onto an artifact, or a case alias that realpath canonicalises), or
@@ -733,12 +787,13 @@ export async function validateWorkflow(raw: unknown, root: string, options: Vali
         try {
             real = await fs.realpath(candidate);
         }
-        catch {
+        catch (error) {
+            const reason = realpathFailure(error);
             if (expected !== undefined) {
-                markStale(e.file, 'missing');
+                markStale(e.file, reason);
                 continue;
             }
-            issues.push({ path: `${at}.file`, message: 'does not exist' });
+            issues.push({ path: `${at}.file`, message: reason === 'missing' ? 'does not exist' : 'cannot be read' });
             continue;
         }
         if (!contained(real)) {
@@ -760,13 +815,15 @@ export async function validateWorkflow(raw: unknown, root: string, options: Vali
             issues.push({ path: `${at}.file`, message });
             continue;
         }
-        fingerprints[e.file] = loaded.hash;
+        fingerprints.set(e.file, loaded.hash);
         if (expected !== undefined && loaded.hash !== expected) {
             markStale(e.file, 'changed', real);
             continue;
         }
-        const text = textOf(loaded);
-        if (text === null) {
+        // Like the helper, the resolved file's suffix decides: a cell is required for .ipynb
+        // evidence and refused for every other file.
+        const isNotebook = path.extname(real).toLowerCase() === '.ipynb';
+        if (loaded.text === null) {
             if (expected !== undefined) {
                 markStale(e.file, 'unreadable', real);
                 continue;
@@ -774,19 +831,32 @@ export async function validateWorkflow(raw: unknown, root: string, options: Vali
             issues.push({ path: `${at}.file`, message: 'cannot be decoded as UTF-8' });
             continue;
         }
+        if (isNotebook ? loaded.notebook === undefined : loaded.lines === undefined) {
+            const text = textOf(loaded);
+            if (text === null) {
+                if (expected !== undefined) {
+                    markStale(e.file, 'unreadable', real);
+                    continue;
+                }
+                issues.push({ path: `${at}.file`, message: 'cannot be decoded as UTF-8' });
+                continue;
+            }
+            if (isNotebook) {
+                const parsed = parseJson(text);
+                loaded.notebook = { value: parsed !== undefined && withinJsonDepth(parsed, MAX_NOTEBOOK_DEPTH) ? parsed : undefined };
+            }
+            else {
+                loaded.lines = splitLines(text);
+            }
+            loaded.text = undefined;
+        }
         let lines: string[];
-        // Like the helper, the resolved file's suffix decides: a cell is required for .ipynb
-        // evidence and refused for every other file.
-        if (path.extname(real).toLowerCase() === '.ipynb') {
+        if (isNotebook) {
             if (e.cell === undefined) {
                 issues.push({ path: `${at}.cell`, message: 'notebook evidence requires a zero-based cell index' });
                 continue;
             }
-            if (loaded.notebook === undefined) {
-                const parsed = parseJson(text);
-                loaded.notebook = { value: parsed !== undefined && withinJsonDepth(parsed, MAX_NOTEBOOK_DEPTH) ? parsed : undefined };
-            }
-            const cellText = notebookCellSource(loaded.notebook.value, e.cell);
+            const cellText = notebookCellSource(loaded.notebook!.value, e.cell);
             if (cellText === undefined) {
                 issues.push({ path: `${at}.cell`, message: 'does not resolve to a notebook cell' });
                 continue;
@@ -798,8 +868,7 @@ export async function validateWorkflow(raw: unknown, root: string, options: Vali
             continue;
         }
         else {
-            loaded.lines ??= splitLines(text);
-            lines = loaded.lines;
+            lines = loaded.lines!;
         }
         if (e.endLine > lines.length) {
             issues.push({ path: `${at}.endLine`, message: 'is outside the cited source' });
@@ -807,6 +876,16 @@ export async function validateWorkflow(raw: unknown, root: string, options: Vali
         }
         if (!quoteMatches(e.quote, lines, e.line, e.endLine))
             issues.push({ path: `${at}.quote`, message: 'does not exactly match the current LF-normalized lines' });
+    }
+    // Drop decoded buffers, lines, and notebooks before scanning inspectedFiles; keep only hashes and errors.
+    for (const entry of cache.values()) {
+        const loaded = await entry;
+        if (loaded.ok) {
+            loaded.bytes = undefined;
+            loaded.text = undefined;
+            loaded.lines = undefined;
+            loaded.notebook = undefined;
+        }
     }
     const cited = new Set(doc.evidence.map(e => e.file));
     const seen = new Set<string>();
@@ -834,12 +913,13 @@ export async function validateWorkflow(raw: unknown, root: string, options: Vali
         try {
             real = await fs.realpath(abs);
         }
-        catch {
+        catch (error) {
+            const reason = realpathFailure(error);
             if (expected !== undefined) {
-                markStale(rel, 'missing');
+                markStale(rel, reason);
                 continue;
             }
-            issues.push({ path: at, message: `${rel} does not exist` });
+            issues.push({ path: at, message: reason === 'missing' ? `${rel} does not exist` : `${rel} cannot be read` });
             continue;
         }
         if (!contained(real)) {
@@ -850,7 +930,7 @@ export async function validateWorkflow(raw: unknown, root: string, options: Vali
         if (await ownedTarget(real))
             continue;
         files.add(real);
-        const loaded = await load(real);
+        const loaded = await load(real, true);
         if (!loaded.ok) {
             if (expected !== undefined) {
                 markStale(rel, staleReason(loaded.reason), real);
@@ -863,7 +943,7 @@ export async function validateWorkflow(raw: unknown, root: string, options: Vali
             issues.push({ path: at, message });
             continue;
         }
-        fingerprints[rel] = loaded.hash;
+        fingerprints.set(rel, loaded.hash);
         if (expected !== undefined && loaded.hash !== expected)
             markStale(rel, 'changed', real);
     }
@@ -871,8 +951,14 @@ export async function validateWorkflow(raw: unknown, root: string, options: Vali
         return { issues };
     const stale = [...staleByRel.values()].sort((a, b) => a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0);
     const sortedFingerprints: Record<string, string> = {};
-    for (const rel of Object.keys(fingerprints).sort())
-        sortedFingerprints[rel] = fingerprints[rel]!;
+    for (const rel of [...fingerprints.keys()].sort()) {
+        Object.defineProperty(sortedFingerprints, rel, {
+            value: fingerprints.get(rel)!,
+            enumerable: true,
+            writable: true,
+            configurable: true
+        });
+    }
     return {
         value: {
             document: doc,

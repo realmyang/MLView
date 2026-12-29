@@ -86,7 +86,6 @@ export function renderOutlineTree(panel: HTMLElement, s: OutlineState, cb: Outli
     }
     on(row, 'click', () => cb.onSelectLane(lane.id));
     const kids = s.index.roots(lane.id);
-    item.setAttribute('aria-expanded', kids.length ? 'true' : 'false');
     if (kids.length) item.appendChild(branch(kids, s, cb));
   }
 
@@ -179,55 +178,63 @@ function renderRelationships(panel: HTMLElement, s: OutlineState, cb: OutlineCal
   show(initial);
 }
 
-/** One `role="group"` level of the drawn hierarchy. */
-function branch(ids: string[], s: OutlineState, cb: OutlineCallbacks): HTMLElement {
-  const ul = el('ul');
-  ul.setAttribute('role', 'group');
-  for (const id of ids) {
-    const node = s.index.nodeById.get(id);
-    if (!node) continue;
-    const item = add(ul, el('li', 'mlv-outline__item'));
-    item.setAttribute('role', 'treeitem');
-    item.setAttribute('data-outline-id', id);
-    item.tabIndex = -1;
+/** One `role="group"` level of the drawn hierarchy, built iteratively so deep chains never overflow the stack. */
+function branch(rootIds: string[], s: OutlineState, cb: OutlineCallbacks): HTMLElement {
+  const rootUl = el('ul');
+  rootUl.setAttribute('role', 'group');
+  const stack: Array<{ ul: HTMLElement; ids: string[] }> = [{ ul: rootUl, ids: rootIds }];
+  while (stack.length > 0) {
+    const { ul, ids } = stack.pop()!;
+    const next: Array<{ ul: HTMLElement; ids: string[] }> = [];
+    for (const id of ids) {
+      const node = s.index.nodeById.get(id);
+      if (!node) continue;
+      const item = add(ul, el('li', 'mlv-outline__item'));
+      item.setAttribute('role', 'treeitem');
+      item.setAttribute('data-outline-id', id);
+      item.tabIndex = -1;
 
-    // The DRAWN children, matching the canvas and every other consumer.
-    const kids = s.index.laneChildren(id);
-    const collapsed = kids.length > 0 && s.collapsed.has(id);
-    if (kids.length) item.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+      // The DRAWN children, matching the canvas and every other consumer.
+      const kids = s.index.laneChildren(id);
+      const collapsed = kids.length > 0 && s.collapsed.has(id);
+      if (kids.length) item.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
 
-    const row = add(item, el('div', 'mlv-outline__row'));
-    const selected = s.selectedNodeId === id;
-    item.setAttribute('aria-selected', selected ? 'true' : 'false');
-    if (selected) row.classList.add('is-selected');
-    if (kids.length) {
-      const chev = uiIcon('chevron', 12);
-      chev.setAttribute('class', 'mlv-uicon mlv-outline__chevron');
-      row.appendChild(chev);
-    } else {
-      add(row, el('span', 'mlv-outline__chevron mlv-outline__chevron--none'));
-    }
-    add(row, el('span', 'mlv-outline__label', node.label || node.qualname));
-    // An inferred or unresolved step says so; an observed one carries no mark.
-    const tag = basisTagText(node.basis);
-    if (tag) add(row, el('span', 'mlv-outline__stage', tag)).setAttribute('data-basis', node.basis || '');
-    // Added or changed since the revision this panel showed before, shown and said.
-    const change = changeOf(s.changes, 'node', id);
-    if (change) {
-      row.appendChild(changeTag(change, s.changes!.since));
-      add(row, el('span', 'mlv-sr', ', ' + changeSpoken(change)));
-    }
-    const glyph = severityFor(s, id);
-    if (glyph) row.appendChild(glyph);
-    on(row, 'click', (ev: MouseEvent) => cb.onSelectNode(id, ev));
+      const row = add(item, el('div', 'mlv-outline__row'));
+      const selected = s.selectedNodeId === id;
+      item.setAttribute('aria-selected', selected ? 'true' : 'false');
+      if (selected) row.classList.add('is-selected');
+      if (kids.length) {
+        const chev = uiIcon('chevron', 12);
+        chev.setAttribute('class', 'mlv-uicon mlv-outline__chevron');
+        row.appendChild(chev);
+      } else {
+        add(row, el('span', 'mlv-outline__chevron mlv-outline__chevron--none'));
+      }
+      add(row, el('span', 'mlv-outline__label', node.label || node.qualname));
+      // An inferred or unresolved step says so; an observed one carries no mark.
+      const tag = basisTagText(node.basis);
+      if (tag) add(row, el('span', 'mlv-outline__stage', tag)).setAttribute('data-basis', node.basis || '');
+      // Added or changed since the revision this panel showed before, shown and said.
+      const change = changeOf(s.changes, 'node', id);
+      if (change) {
+        row.appendChild(changeTag(change, s.changes!.since));
+        add(row, el('span', 'mlv-sr', ', ' + changeSpoken(change)));
+      }
+      const glyph = severityFor(s, id);
+      if (glyph) row.appendChild(glyph);
+      on(row, 'click', (ev: MouseEvent) => cb.onSelectNode(id, ev));
 
-    if (kids.length) {
-      const sub = branch(kids, s, cb);
-      sub.hidden = collapsed;
-      item.appendChild(sub);
+      if (kids.length) {
+        const sub = el('ul');
+        sub.setAttribute('role', 'group');
+        sub.hidden = collapsed;
+        item.appendChild(sub);
+        next.push({ ul: sub, ids: kids });
+      }
     }
+    for (let i = next.length - 1; i >= 0; i--) stack.push(next[i]);
   }
-  return ul;
+  return rootUl;
 }
 
 /** The visible "new" or "changed" tag of a row; the row's name says it in words. */
@@ -343,7 +350,7 @@ function wireTree(tree: HTMLElement, cb: OutlineCallbacks): void {
       case 'ArrowRight':
         ev.preventDefault();
         if (expanded === 'false' && nodeId) cb.onToggleCollapse(nodeId);
-        else if (expanded === 'true') focusItem(tree, firstChildItem(item));
+        else if (expanded === 'true' || !nodeId) focusItem(tree, firstChildItem(item));
         return;
       case 'ArrowLeft':
         ev.preventDefault();

@@ -36,12 +36,12 @@ function exportRequest(app: App): ExportRequest | null {
 
 export function runExport(app: App, action: ExportActionId): void {
   const host = {
-    post: (msg: any) => app.bridge.post(msg),
+    post: (msg: any) => { if (!app.destroyed) app.bridge.post(msg); },
     request: (msg: any, onResult: (result: any) => void) => {
-      app.postRequest(msg, onResult);
+      if (!app.destroyed) app.postRequest(msg, onResult);
     },
-    toast: (text: string) => app.view.toast(text),
-    announce: (text: string) => app.announce(text),
+    toast: (text: string) => { if (!app.destroyed) app.view.toast(text); },
+    announce: (text: string) => { if (!app.destroyed) app.announce(text); },
   };
   const request = exportRequest(app);
   if (!request) {

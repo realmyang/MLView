@@ -242,27 +242,65 @@ function readError(error: unknown): ArtifactRead {
     return { kind: 'unreadable', detail: typeof code === 'string' ? code : 'read error', transient: typeof code === 'string' && TRANSIENT_CODES.has(code) };
 }
 export async function readArtifactFile(fsPath: string): Promise<ArtifactRead> {
-    let stat: Awaited<ReturnType<typeof fs.stat>>;
+    let handle: Awaited<ReturnType<typeof fs.open>>;
     try {
-        stat = await fs.stat(fsPath);
+        const flags = process.platform === 'win32' ? 'r' : (fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
+        handle = await fs.open(fsPath, flags);
     }
     catch (error) {
+        const code = (error as NodeJS.ErrnoException | undefined)?.code;
+        if (code === 'EISDIR' || code === 'ENXIO' || code === 'EOPNOTSUPP')
+            return { kind: 'unreadable', detail: 'it is not a regular file' };
+        if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+            try {
+                if (!(await fs.stat(fsPath)).isFile())
+                    return { kind: 'unreadable', detail: 'it is not a regular file' };
+            }
+            catch {
+                // Fall through to report the original open error.
+            }
+        }
         return readError(error);
     }
-    if (!stat.isFile())
-        return { kind: 'unreadable', detail: 'it is not a regular file' };
-    if (stat.size > MAX_DOCUMENT_BYTES)
-        return { kind: 'unreadable', detail: `it exceeds the ${MAX_DOCUMENT_BYTES}-byte limit` };
-    let bytes: Buffer;
     try {
-        bytes = await fs.readFile(fsPath);
+        const stat = await handle.stat();
+        if (!stat.isFile())
+            return { kind: 'unreadable', detail: 'it is not a regular file' };
+        if (stat.size > MAX_DOCUMENT_BYTES)
+            return { kind: 'unreadable', detail: `it exceeds the ${MAX_DOCUMENT_BYTES}-byte limit` };
+        const capacity = MAX_DOCUMENT_BYTES + 1;
+        let target = new Uint8Array(Math.min(Math.max(stat.size + 1, 1), capacity));
+        let total = 0;
+        while (total < capacity) {
+            if (total === target.length) {
+                const grown = new Uint8Array(Math.min(Math.max(target.length * 2, 4096), capacity));
+                grown.set(target.subarray(0, total));
+                target = grown;
+            }
+            const { bytesRead } = await handle.read(target, total, target.length - total, null);
+            if (bytesRead === 0)
+                break;
+            total += bytesRead;
+        }
+        if (total > MAX_DOCUMENT_BYTES)
+            return { kind: 'unreadable', detail: `it exceeds the ${MAX_DOCUMENT_BYTES}-byte limit` };
+        return { kind: 'bytes', bytes: target.subarray(0, total) };
     }
     catch (error) {
+        const code = (error as NodeJS.ErrnoException | undefined)?.code;
+        if (code === 'EISDIR')
+            return { kind: 'unreadable', detail: 'it is not a regular file' };
         return readError(error);
     }
-    if (bytes.length > MAX_DOCUMENT_BYTES)
-        return { kind: 'unreadable', detail: `it exceeds the ${MAX_DOCUMENT_BYTES}-byte limit` };
-    return { kind: 'bytes', bytes: new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength) };
+    finally {
+        await handle.close().catch(() => undefined);
+    }
+}
+function strictlyInsideReal(realPath: string, realRoot: string): boolean {
+    const root = process.platform === 'win32' ? realRoot.toLowerCase() : realRoot;
+    const target = process.platform === 'win32' ? realPath.toLowerCase() : realPath;
+    const rel = path.relative(root, target);
+    return !!rel && rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel);
 }
 const defaultIo: AuthoredPanelIo = { readArtifact: readArtifactFile };
 const asciiLower = (value: string): string => value.replace(/[A-Z]/g, c => String.fromCharCode(c.charCodeAt(0) + 32));
@@ -468,9 +506,11 @@ export class AuthoredDiagramController implements vscode.Disposable, vscode.Cust
             watcher.onDidChange(uri => this.diskChanged(uri)),
             watcher.onDidCreate(uri => this.diskChanged(uri)),
             watcher.onDidDelete(uri => this.diskChanged(uri)),
-            // Buffer edits never change what is validated; they only update the unsaved-changes status.
+            // Buffer edits and closes never change what is validated; they only update the unsaved-changes status.
             vscode.workspace.onDidChangeTextDocument(event => this.bufferChanged(event.document.uri)),
-            vscode.workspace.onDidChangeNotebookDocument(event => this.bufferChanged(event.notebook.uri))
+            vscode.workspace.onDidChangeNotebookDocument(event => this.bufferChanged(event.notebook.uri)),
+            vscode.workspace.onDidCloseTextDocument(doc => this.bufferChanged(doc.uri)),
+            vscode.workspace.onDidCloseNotebookDocument(nb => this.bufferChanged(nb.uri))
         );
     }
     private unwatchSources(): void {
@@ -769,11 +809,66 @@ export class AuthoredDiagramController implements vscode.Disposable, vscode.Cust
         if (this.disposed || !this.tabWatch)
             return 0;
         const groups = vscode.window.tabGroups.all;
-        const tabs = groups.flatMap(group => group.tabs);
-        const titles = new Set(tabs.filter(isLegacyTab).map(tab => tab.label));
-        const files = new Set(tabs.filter(isDiagramTab).map(tab => artifactKey(tab.input.uri.fsPath)));
+        const editorTabs = new Map<string, number>();
+        const legacyTabs = new Map<string, number>();
+        for (const group of groups) {
+            for (const tab of group.tabs) {
+                if (isDiagramTab(tab)) {
+                    const key = artifactKey(tab.input.uri.fsPath);
+                    editorTabs.set(key, (editorTabs.get(key) ?? 0) + 1);
+                } else if (isLegacyTab(tab)) {
+                    legacyTabs.set(tab.label, (legacyTabs.get(tab.label) ?? 0) + 1);
+                }
+            }
+        }
+        const liveEditorColumns = new Set<string>();
+        for (const panel of this.panels) {
+            const rec = panel.record();
+            const key = artifactKey(rec.artifact);
+            const count = editorTabs.get(key) ?? 0;
+            if (count > 0)
+                editorTabs.set(key, count - 1);
+            if (rec.column !== undefined)
+                liveEditorColumns.add(`${key}\0${rec.column}`);
+        }
+        for (const [panel, notice] of this.notices) {
+            const key = artifactKey(notice.uri.fsPath);
+            const count = editorTabs.get(key) ?? 0;
+            if (count > 0)
+                editorTabs.set(key, count - 1);
+            if (typeof panel.viewColumn === 'number' && panel.viewColumn > 0)
+                liveEditorColumns.add(`${key}\0${panel.viewColumn}`);
+        }
+        for (const panel of this.migrating) {
+            const count = legacyTabs.get(panel.title) ?? 0;
+            if (count > 0)
+                legacyTabs.set(panel.title, count - 1);
+        }
         const before = this.pending.length;
-        this.pending = this.pending.filter(entry => entry.kind === 'editor' ? files.has(artifactKey(entry.artifact)) : titles.has(entry.title));
+        const remainingEditors = new Map(editorTabs);
+        const remainingLegacy = new Map(legacyTabs);
+        const orderedPending = [
+            ...this.pending.filter(entry => entry.kind !== 'editor' || entry.column === undefined || !liveEditorColumns.has(`${artifactKey(entry.artifact)}\0${entry.column}`)),
+            ...this.pending.filter(entry => entry.kind === 'editor' && entry.column !== undefined && liveEditorColumns.has(`${artifactKey(entry.artifact)}\0${entry.column}`)),
+        ];
+        const kept: PanelRecord[] = [];
+        for (const entry of orderedPending) {
+            if (entry.kind === 'editor') {
+                const key = artifactKey(entry.artifact);
+                const left = remainingEditors.get(key) ?? 0;
+                if (left > 0) {
+                    remainingEditors.set(key, left - 1);
+                    kept.push(entry);
+                }
+            } else {
+                const left = remainingLegacy.get(entry.title) ?? 0;
+                if (left > 0) {
+                    remainingLegacy.set(entry.title, left - 1);
+                    kept.push(entry);
+                }
+            }
+        }
+        this.pending = kept;
         const dead: { tab: vscode.Tab; entry: PanelRecord; column: vscode.ViewColumn }[] = [];
         for (const group of groups) {
             const tab = group.activeTab;
@@ -1093,7 +1188,7 @@ class AuthoredPanel implements vscode.Disposable, RevealPanel {
     private initialLoad: Promise<void> | undefined;
     /** The latest active `load()` or `reopen()` promise, awaited by `settle()`. */
     private activeLoad: Promise<void> | undefined;
-    constructor(private readonly panel: vscode.WebviewPanel, private readonly artifact: vscode.Uri, private folder: vscode.WorkspaceFolder, private readonly ctx: vscode.ExtensionContext, private readonly log: Logger, private readonly onDispose: () => void, private readonly hooks: PanelHooks, private readonly validator: typeof validateWorkflow, private readonly io: AuthoredPanelIo) {
+    constructor(private readonly panel: vscode.WebviewPanel, private artifact: vscode.Uri, private folder: vscode.WorkspaceFolder, private readonly ctx: vscode.ExtensionContext, private readonly log: Logger, private readonly onDispose: () => void, private readonly hooks: PanelHooks, private readonly validator: typeof validateWorkflow, private readonly io: AuthoredPanelIo) {
         this.artifactRel = toPosixRelative(folder.uri.fsPath, artifact.fsPath);
         this.dependencies.addPath(artifact.fsPath);
         this.realToRel.set(normCase(artifact.fsPath), this.artifactRel);
@@ -1179,6 +1274,8 @@ class AuthoredPanel implements vscode.Disposable, RevealPanel {
     async reopen(show = true): Promise<void> {
         this.lineage.reset();
         this.reloads.begin();
+        this.freshnessVersion++;
+        this.jumpChecks = undefined;
         this.cancelRetry();
         this.retryCount = 0;
         if (show)
@@ -1228,9 +1325,23 @@ class AuthoredPanel implements vscode.Disposable, RevealPanel {
             this.hooks.citationsChanged();
             return false;
         }
-        if (path.resolve(target.folder.uri.fsPath) !== path.resolve(this.folder.uri.fsPath)) {
+        const folderChanged = path.resolve(target.folder.uri.fsPath) !== path.resolve(this.folder.uri.fsPath);
+        const artifactChanged = target.uri.fsPath !== this.artifact.fsPath;
+        if (folderChanged || artifactChanged) {
+            if (folderChanged) {
+                this.lineage.clearBaseline();
+                this.citations = undefined;
+                this.rootHint = undefined;
+                this.realToRel.clear();
+                this.hooks.citationsChanged();
+            }
             this.folder = target.folder;
+            this.artifact = target.uri;
             this.artifactRel = toPosixRelative(this.folder.uri.fsPath, this.artifact.fsPath);
+            if (artifactChanged) {
+                this.dependencies.addPath(this.artifact.fsPath);
+                this.hooks.changed();
+            }
         }
         this.sourceChanged();
         return true;
@@ -1257,7 +1368,25 @@ class AuthoredPanel implements vscode.Disposable, RevealPanel {
     }
     /** Read the artifact from disk, parse it and validate it. */
     private async readCandidate(): Promise<ParsedCandidate | undefined> {
-        const read = await this.io.readArtifact(this.artifact.fsPath);
+        let realRoot: string;
+        let realArtifact: string;
+        try {
+            [realRoot, realArtifact] = await Promise.all([
+                fs.realpath(this.folder.uri.fsPath),
+                fs.realpath(this.artifact.fsPath)
+            ]);
+        }
+        catch (error) {
+            const failed = readError(error);
+            if (failed.kind === 'missing')
+                return { kind: 'missing' };
+            return failed.kind === 'unreadable' && failed.transient
+                ? { kind: 'unreadable', detail: failed.detail, transient: true }
+                : { kind: 'unreadable', detail: failed.kind === 'unreadable' ? failed.detail : 'read error' };
+        }
+        if (!strictlyInsideReal(realArtifact, realRoot))
+            return { kind: 'unreadable', detail: 'it resolves outside the workspace folder' };
+        const read = await this.io.readArtifact(realArtifact);
         if (read.kind === 'missing')
             return { kind: 'missing' };
         if (read.kind === 'unreadable')
@@ -1353,7 +1482,7 @@ class AuthoredPanel implements vscode.Disposable, RevealPanel {
                 relSet.add(rel);
         const dirtyCheckVersion = ++this.dirtyVersion;
         const needRetainedHint = !!priorValid && (!candidateValid || (!!this.rootHint && path.resolve(this.rootHint.root) !== path.resolve(root)));
-        const [{ rootReal, artifactReal, relReals }, openDirty, candidateHint, retainedHint] = await Promise.all([
+        const [{ rootReal, artifactReal, relReals, danglingTargets }, openDirty, candidateHint, retainedHint] = await Promise.all([
             this.resolvePaths(root, [...relSet]),
             this.openDirtyIds(),
             candidateValid ? this.computeRootHintFor(candidateValid, root) : Promise.resolve(undefined),
@@ -1362,6 +1491,8 @@ class AuthoredPanel implements vscode.Disposable, RevealPanel {
         // Recheck before mutating lineage or state so a superseded run cannot publish torn state.
         if (this.disposed || !this.reloads.isCurrent(generation))
             return;
+        const priorFull = this.lineage.displayed?.full;
+        const priorStaleSig = priorValid ? JSON.stringify(priorValid.stale) : undefined;
         const observation = this.lineage.observe(candidate);
         const verdict = observation.verdict;
         this.pendingCheck = false;
@@ -1372,6 +1503,11 @@ class AuthoredPanel implements vscode.Disposable, RevealPanel {
         let candidateTracked: string[] = [];
         let candidateFiles: string[] = [];
         if (verdict === 'adopt' || verdict === 'refresh') {
+            const candidateStaleSig = candidateValid ? JSON.stringify(candidateValid.stale) : undefined;
+            if (verdict === 'adopt' || (candidate.kind === 'json' && (candidate.full !== priorFull || candidateStaleSig !== priorStaleSig))) {
+                this.freshnessVersion++;
+                this.jumpChecks = undefined;
+            }
             this.rejection = undefined;
             // A new revision is compared with the one it replaces when it names that one as its
             // parent; a refresh keeps the comparison.
@@ -1396,7 +1532,7 @@ class AuthoredPanel implements vscode.Disposable, RevealPanel {
             else if (!priorValid)
                 this.rootHint = undefined;
         }
-        this.rebuildDependencies(root, rootReal, artifactReal, relReals, candidateTracked, candidateFiles);
+        this.rebuildDependencies(root, rootReal, artifactReal, relReals, danglingTargets, candidateTracked, candidateFiles);
         this.dirty = this.matchDirty(openDirty);
         if (this.dirtyVersion !== dirtyCheckVersion)
             this.bufferChanged();
@@ -1463,20 +1599,28 @@ class AuthoredPanel implements vscode.Disposable, RevealPanel {
             this.log.warn(`could not keep the diagram's tab open: ${error instanceof Error ? error.message : String(error)}`);
         });
     }
+    private currentStaleFiles(): { path: string; reason: string }[] {
+        const elsewhere = new Set(this.rootHint?.files ?? []);
+        return (this.lastValid?.stale ?? []).map(s => ({ path: s.rel, reason: elsewhere.has(s.rel) ? 'elsewhere' : s.reason }));
+    }
     /**
      * The displayed revision, with what it is compared with: `previous`, the
      * document this panel showed just before, only when `document` names it as its parent; or
      * `replaced`, that revision's id, when `document` does not follow it. The webview lists the
      * changes in About and tags what was added or changed; a new page gets them again here.
+     * Any currently known stale files are carried on the frame so a remounted page sees them
+     * before resuming a Changed-files review walk.
      */
     private postWorkflow(document: ValidatedWorkflow['document']): void {
         const { previous, replaced } = this.comparison;
+        const stale = this.currentStaleFiles();
+        const extra = stale.length ? { stale } : {};
         if (previous && previous.revision.id === document.revision.parent)
-            this.post({ v: 1, type: 'workflow', document, previous });
+            this.post({ v: 1, type: 'workflow', document, previous, ...extra });
         else if (replaced && replaced !== document.revision.id && replaced !== document.revision.parent)
-            this.post({ v: 1, type: 'workflow', document, replaced });
+            this.post({ v: 1, type: 'workflow', document, replaced, ...extra });
         else
-            this.post({ v: 1, type: 'workflow', document });
+            this.post({ v: 1, type: 'workflow', document, ...extra });
     }
     /**
      * The stale cited and inspected files of the displayed revision, each with its reason, so the
@@ -1488,8 +1632,7 @@ class AuthoredPanel implements vscode.Disposable, RevealPanel {
     private postStale(): void {
         if (!this.ready || this.disposed)
             return;
-        const elsewhere = new Set(this.rootHint?.files ?? []);
-        const files = (this.lastValid?.stale ?? []).map(s => ({ path: s.rel, reason: elsewhere.has(s.rel) ? 'elsewhere' : s.reason }));
+        const files = this.currentStaleFiles();
         const key = JSON.stringify(files);
         if (key === (this.lastPostedStale ?? '[]'))
             return;
@@ -1628,59 +1771,114 @@ class AuthoredPanel implements vscode.Disposable, RevealPanel {
         this.lastPostedBanner = message;
         this.post({ v: 1, type: 'workflowError', message, retained: this.lineage.displayed !== null, codes });
     }
-    private async resolvePaths(root: string, rels: readonly string[]): Promise<{ rootReal: string | undefined; artifactReal: string | undefined; relReals: Map<string, string | undefined> }> {
-        const [rootReal, artifactReal, entries] = await Promise.all([
-            fs.realpath(root).catch(() => undefined),
-            fs.realpath(this.artifact.fsPath).catch(() => undefined),
-            Promise.all(rels.map(async (rel): Promise<[string, string | undefined]> => {
-                try {
-                    return [rel, await fs.realpath(path.resolve(root, rel))];
+    /**
+     * Resolve a dangling intra-workspace symlink chain (bounded to 16 hops) to its target path
+     * inside `rootReal` / `root`, so recreating a deleted target still triggers revalidation.
+     */
+    private async resolveDanglingTarget(candidate: string, root: string, rootReal: string | undefined): Promise<string | undefined> {
+        const boundary = rootReal ?? path.resolve(root);
+        let current = candidate;
+        let sawLink = false;
+        for (let depth = 0; depth < 16; depth++) {
+            let link: string;
+            try {
+                link = await fs.readlink(current);
+            }
+            catch {
+                return sawLink && strictlyInsideReal(current, boundary) ? current : undefined;
+            }
+            sawLink = true;
+            const resolvedDir = await fs.realpath(path.dirname(current)).catch(() => path.dirname(current));
+            current = path.resolve(resolvedDir, link);
+            const parentReal = await fs.realpath(path.dirname(current)).catch(() => undefined);
+            if (parentReal)
+                current = path.join(parentReal, path.basename(current));
+            if (!strictlyInsideReal(current, boundary))
+                return undefined;
+        }
+        return undefined;
+    }
+    private async resolvePaths(root: string, rels: readonly string[]): Promise<{
+        rootReal: string | undefined;
+        artifactReal: string | undefined;
+        relReals: Map<string, string | undefined>;
+        danglingTargets: string[];
+    }> {
+        const rootReal = await fs.realpath(root).catch(() => undefined);
+        const danglingTargets: string[] = [];
+        const resolveWithDangling = async (candidate: string): Promise<string | undefined> => {
+            try {
+                return await fs.realpath(candidate);
+            }
+            catch (error) {
+                if ((error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') {
+                    const target = await this.resolveDanglingTarget(candidate, root, rootReal);
+                    if (target)
+                        danglingTargets.push(target);
                 }
-                catch {
-                    return [rel, undefined];
-                }
-            }))
+                return undefined;
+            }
+        };
+        const [artifactReal, entries] = await Promise.all([
+            resolveWithDangling(this.artifact.fsPath),
+            Promise.all(rels.map(async (rel): Promise<[string, string | undefined]> => [rel, await resolveWithDangling(path.resolve(root, rel))]))
         ]);
-        return { rootReal, artifactReal, relReals: new Map(entries) };
+        return { rootReal, artifactReal, relReals: new Map(entries), danglingTargets };
     }
     private rebuildDependencies(
         root: string,
         rootReal: string | undefined,
         artifactReal: string | undefined,
         relReals: ReadonlyMap<string, string | undefined>,
+        danglingTargets: readonly string[],
         candidateTracked: readonly string[],
         candidateFiles: readonly string[]
     ): void {
         const deps = new DependencySet();
         const realToRel = new Map<string, string>();
+        const addWorkspaceAlias = (real: string | undefined): void => {
+            if (!real || !rootReal)
+                return;
+            const rel = path.relative(rootReal, real);
+            if (rel && rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel))
+                deps.addPath(path.resolve(root, rel));
+        };
         deps.addPath(this.artifact.fsPath);
         if (artifactReal) {
             deps.addPath(artifactReal);
-            if (rootReal) {
-                const rel = path.relative(rootReal, artifactReal);
-                if (rel && rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel))
-                    deps.addPath(path.resolve(root, rel));
-            }
+            addWorkspaceAlias(artifactReal);
         }
         if (this.lastValid) {
             for (const rel of trackedFiles(this.lastValid.document)) {
                 const abs = path.resolve(root, rel);
                 const real = relReals.get(rel);
                 deps.add(rel, root, real);
+                addWorkspaceAlias(real);
                 const id = normCase(real ?? abs);
                 if (!realToRel.has(id))
                     realToRel.set(id, rel);
             }
-            for (const real of this.lastValid.files)
+            for (const real of this.lastValid.files) {
                 deps.addPath(real);
+                addWorkspaceAlias(real);
+            }
         }
         const artifactId = normCase(artifactReal ?? this.artifact.fsPath);
         if (!realToRel.has(artifactId))
             realToRel.set(artifactId, this.artifactRel);
-        for (const rel of candidateTracked)
-            deps.add(rel, root, relReals.get(rel));
-        for (const real of candidateFiles)
+        for (const rel of candidateTracked) {
+            const real = relReals.get(rel);
+            deps.add(rel, root, real);
+            addWorkspaceAlias(real);
+        }
+        for (const real of candidateFiles) {
             deps.addPath(real);
+            addWorkspaceAlias(real);
+        }
+        for (const target of danglingTargets) {
+            deps.addPath(target);
+            addWorkspaceAlias(target);
+        }
         this.dependencies = deps;
         this.realToRel = realToRel;
     }
@@ -1966,7 +2164,7 @@ class AuthoredPanel implements vscode.Disposable, RevealPanel {
         const staleFile = checked.stale;
         if (staleFile) {
             const hint = this.rootHint;
-            if (hint && hint.files.includes(evidence.file))
+            if (staleFile.reason === 'missing' && hint && hint.files.includes(evidence.file))
                 return { outcome: 'blocked', reason: 'elsewhere', message: blockedOpenText('elsewhere', file, { folder: listFiles([hintFolderName(hint)]) }), warning: rootHintJumpText(evidence.id, file, hint, listFiles) };
             return { outcome: 'blocked', reason: staleFile.reason, message: blockedOpenText(staleFile.reason, file, { revisionId: jump.revision }), warning: staleJumpText(evidence.id, file, staleFile.reason, jump.revision) };
         }
@@ -2401,7 +2599,7 @@ class AuthoredPanel implements vscode.Disposable, RevealPanel {
      * on the window would come too late: VS Code's forwarder is attached to that window before this
      * page's scripts run, and it stays attached.)
      */
-    private render(): void { const nonce = createNonce(); const script = this.panel.webview.asWebviewUri(vscode.Uri.joinPath(this.ctx.extensionUri, 'media', 'mlview.js')); const style = this.panel.webview.asWebviewUri(vscode.Uri.joinPath(this.ctx.extensionUri, 'media', 'mlview.css')); this.panel.webview.html = `<!doctype html><html><head><meta charset="UTF-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src ${this.panel.webview.cspSource} data:; style-src ${this.panel.webview.cspSource}; script-src 'nonce-${nonce}' ${this.panel.webview.cspSource};"><link rel="stylesheet" href="${style}"></head><body><div id="mlview-root"></div><script nonce="${nonce}" src="${script}"></script><script nonce="${nonce}">(function(){var root=document.getElementById('mlview-root');var bridge=window.MLView.bridges.vscode();var save=bridge.saveState.bind(bridge);var artifact=null;bridge.saveState=function(state){save(Object.assign({},state,{artifact:artifact}));};var app=null;bridge.onMessage(function(m){if(!m||m.v!==1)return;if(m.type==='init'){if(typeof m.artifact==='string'){artifact=m.artifact;bridge.saveState(bridge.loadState()||{});}if(!app){if(m.theme)bridge.theme=m.theme;if(m.capabilities)bridge.capabilities=m.capabilities;}return;}if(m.type==='theme'){if(!app&&m.kind)bridge.theme=m.kind;return;}if(m.type==='workflow'){if(!app&&m.document){app=window.MLView.mountWorkflow(root,m.document,bridge,{previous:m.previous,replaced:m.replaced});document.addEventListener('keydown',function(e){if(e.key==='Escape'&&e.defaultPrevented)e.stopPropagation();});}return;}if(m.type==='workflowError'){var e=document.getElementById('mlview-authored-error');if(app||!m.message){if(e)e.remove();return;}if(!e){e=document.createElement('pre');e.id='mlview-authored-error';e.setAttribute('role','status');root.prepend(e);}e.textContent=m.message;}});bridge.post({v:1,type:'ready'});}());</script></body></html>`; }
+    private render(): void { const nonce = createNonce(); const script = this.panel.webview.asWebviewUri(vscode.Uri.joinPath(this.ctx.extensionUri, 'media', 'mlview.js')); const style = this.panel.webview.asWebviewUri(vscode.Uri.joinPath(this.ctx.extensionUri, 'media', 'mlview.css')); this.panel.webview.html = `<!doctype html><html><head><meta charset="UTF-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src ${this.panel.webview.cspSource} data:; style-src ${this.panel.webview.cspSource}; script-src 'nonce-${nonce}' ${this.panel.webview.cspSource};"><link rel="stylesheet" href="${style}"></head><body><div id="mlview-root"></div><script nonce="${nonce}" src="${script}"></script><script nonce="${nonce}">(function(){var root=document.getElementById('mlview-root');var bridge=window.MLView.bridges.vscode();var save=bridge.saveState.bind(bridge);var artifact=null;bridge.saveState=function(state){save(Object.assign({},state,{artifact:artifact}));};var app=null;bridge.onMessage(function(m){if(!m||m.v!==1)return;if(m.type==='init'){if(typeof m.artifact==='string'){artifact=m.artifact;bridge.saveState(bridge.loadState()||{});}if(!app){if(m.theme)bridge.theme=m.theme;if(m.capabilities)bridge.capabilities=m.capabilities;}return;}if(m.type==='theme'){if(!app&&m.kind)bridge.theme=m.kind;return;}if(m.type==='workflow'){if(!app&&m.document){app=window.MLView.mountWorkflow(root,m.document,bridge,{previous:m.previous,replaced:m.replaced,stale:m.stale});document.addEventListener('keydown',function(e){if(e.key==='Escape'&&e.defaultPrevented)e.stopPropagation();});}return;}if(m.type==='workflowError'){var e=document.getElementById('mlview-authored-error');if(app||!m.message){if(e)e.remove();return;}if(!e){e=document.createElement('pre');e.id='mlview-authored-error';e.setAttribute('role','status');root.prepend(e);}e.textContent=m.message;}});bridge.post({v:1,type:'ready'});}());</script></body></html>`; }
     dispose(): void {
         if (this.disposed)
             return;
@@ -2410,6 +2608,7 @@ class AuthoredPanel implements vscode.Disposable, RevealPanel {
         this.cancelRetry();
         this.clearHighlight();
         this.jumpSelection = undefined;
+        this.jumpChecks = undefined;
         this.citations = undefined;
         this.realToRel.clear();
         this.pendingReveal = undefined;

@@ -392,7 +392,7 @@ export type HostToUi =
    * id of the revision this panel showed before when `document` does not follow it (About says no
    * changes are listed). A new panel (a window reload, an extension restart) has neither.
    */
-  | { v: 1; type: 'workflow'; document: WorkflowDocument; previous?: WorkflowDocument; replaced?: string }
+  | { v: 1; type: 'workflow'; document: WorkflowDocument; previous?: WorkflowDocument; replaced?: string; stale?: StaleFile[] }
   /**
    * The host's status banner. Before the mount the host bootstrap draws it; after it the App
    * draws it as a notice, and reads `codes` to clear a refinement refusal about the artifact
@@ -490,5 +490,5 @@ export interface WorkflowViewApp extends MLViewApp {
    * `comparison`: the frame's `previous` or `replaced` (see the `workflow` frame); the
    * viewer checks it again (`sanitizeComparison`).
    */
-  setWorkflow(document: WorkflowDocument, preserve?: Partial<ViewState>, comparison?: { previous?: WorkflowDocument; replaced?: string }): void;
+  setWorkflow(document: WorkflowDocument, preserve?: Partial<ViewState>, comparison?: { previous?: WorkflowDocument; replaced?: string; stale?: StaleFile[] }): void;
 }

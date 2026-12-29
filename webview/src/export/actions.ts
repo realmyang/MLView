@@ -17,6 +17,7 @@
 
 import { buildExportSvg, ExportSvgResult } from './svg.js';
 import { rasterize, utf8ToBase64 } from './raster.js';
+import { WEIGHT_BADGE_H, WEIGHT_MIN, weightBadgeAt, weightBadgeWidth } from '../render/weight.js';
 import type { Palette } from './palette.js';
 import type { ScenePlan } from '../render/plan.js';
 import type { Rect } from '../render/canvas.js';
@@ -55,13 +56,28 @@ export function regionRect(request: ExportRequest): Rect {
   let minY = 0;
   let maxX = frame.width;
   let maxY = frame.height;
+  const expand = (x0: number, y0: number, x1: number, y1: number) => {
+    if (x0 < minX) minX = x0;
+    if (y0 < minY) minY = y0;
+    if (x1 > maxX) maxX = x1;
+    if (y1 > maxY) maxY = y1;
+  };
   const margin = 12;
   for (const visual of request.plan.edges) {
-    for (const p of visual.route.points) {
-      if (p.x <= 0 && p.x - margin < minX) minX = p.x - margin;
-      if (p.y <= 0 && p.y - margin < minY) minY = p.y - margin;
-      if (p.x >= frame.width && p.x + margin > maxX) maxX = p.x + margin;
-      if (p.y >= frame.height && p.y + margin > maxY) maxY = p.y + margin;
+    const r = visual.route;
+    for (const p of r.points) {
+      expand(p.x - margin, p.y - margin, p.x + margin, p.y + margin);
+    }
+    const mark = visual.placement ? visual.placement.marker : r.mid;
+    if (visual.severity) {
+      expand(mark.x - 9.5, mark.y - 9.5, mark.x + 9.5, mark.y + 9.5);
+    }
+    const weight = visual.weight && visual.weight > 1 ? Math.floor(visual.weight) : 1;
+    if (weight >= WEIGHT_MIN) {
+      const hw = weightBadgeWidth(weight) / 2 + 1;
+      const hh = WEIGHT_BADGE_H / 2 + 1;
+      const at = weightBadgeAt(mark, r.midAngle, !!visual.severity || r.back);
+      expand(at.x - hw, at.y - hh, at.x + hw, at.y + hh);
     }
   }
   return { x: minX, y: minY, w: maxX - minX, h: maxY - minY };

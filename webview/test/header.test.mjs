@@ -465,3 +465,248 @@ test('search rows put the title before the location, and a count with its units 
   assert.match(meta.textContent, /train\.py/);
   ctx.app.destroy();
 });
+
+test('search results dismiss on outside pointerdown, Refine, MoreMenu, ShortcutSheet, and canvas Escape; Show more lives outside listbox and roving toolbar', async () => {
+  const many = doc();
+  many.nodes = Array.from({ length: 48 }, (_, i) => ({
+    id: 'step-' + i,
+    label: 'Match step ' + i,
+    phase: i < 24 ? 'data' : 'fit',
+    basis: 'observed',
+    evidence: ['e1'],
+  }));
+  many.edges = [];
+  many.findings = [];
+  const ctx = await mount(many, { width: 1440 });
+  try {
+    const input = $(ctx, '.mlv-search .mlv-input');
+    const results = $(ctx, '.mlv-search__results');
+    const runQuery = (q) => {
+      input.focus();
+      input.value = q;
+      input.dispatchEvent(new ctx.window.Event('input', { bubbles: true }));
+    };
+
+    // >40 hits: Show more sits outside [role="listbox"] and outside the header roving toolbar.
+    runQuery('Match step');
+    assert.equal(results.hidden, false);
+    const listbox = results.querySelector('[role="listbox"]');
+    assert.ok(listbox, 'listbox exists inside .mlv-search__results');
+    assert.equal(input.getAttribute('aria-controls'), listbox.id);
+    const more = results.querySelector('[data-search-more="1"]');
+    assert.ok(more, 'Show more button rendered for truncated list');
+    assert.equal(listbox.contains(more), false, 'Show more is outside role="listbox"');
+    assert.equal(results.closest('.mlv-header__bar'), null, 'search results sit outside the roving toolbar');
+    assert.equal($$(ctx, '.mlv-header__bar button').filter((b) => b.tabIndex === 0).length, 1, 'toolbar keeps a single roving tab stop');
+
+    // Clicking Show more expands the list and returns focus to the search input instead of body.
+    more.click();
+    assert.equal($$(ctx, '.mlv-search__results .mlv-result').length, 48);
+    assert.equal(ctx.document.activeElement, input, 'focus stays on search input after Show more');
+
+    // Outside pointerdown on canvas dismisses results.
+    $(ctx, '.mlv-canvas').dispatchEvent(new ctx.window.Event('pointerdown', { bubbles: true }));
+    assert.equal(results.hidden, true);
+
+    // Opening Refine… dismisses results.
+    runQuery('Match step');
+    assert.equal(results.hidden, false);
+    $(ctx, '.mlv-workflow__refine').click();
+    assert.equal(results.hidden, true);
+    $(ctx, '.mlv-workflow__close').click();
+
+    // Opening MoreMenu dismisses results.
+    runQuery('Match step');
+    assert.equal(results.hidden, false);
+    $(ctx, '.mlv-btn--more').click();
+    assert.equal(results.hidden, true);
+    $(ctx, '.mlv-btn--more').click();
+
+    // Opening ShortcutSheet dismisses results.
+    runQuery('Match step');
+    assert.equal(results.hidden, false);
+    ctx.app.toggleShortcuts(true);
+    assert.equal(results.hidden, true);
+    ctx.app.toggleShortcuts(false);
+
+    // Canvas Escape (after blurring search) dismisses results before clearing anything on canvas.
+    runQuery('Match step');
+    assert.equal(results.hidden, false);
+    input.blur();
+    keydown(ctx, $(ctx, '.mlv-canvas'), 'Escape');
+    assert.equal(results.hidden, true);
+  } finally {
+    ctx.app.destroy();
+  }
+});
+
+test('search Show more is reachable via Tab/Shift+Tab when toolbar focus follows search, and Escape on Show more keeps a review walk active', async () => {
+  const many = doc();
+  many.nodes = Array.from({ length: 48 }, (_, i) => ({
+    id: 'step-' + i,
+    label: 'Match step ' + i,
+    phase: i < 24 ? 'data' : 'fit',
+    basis: 'observed',
+    evidence: ['e1'],
+  }));
+  many.edges = [];
+  many.findings = [];
+
+  for (const width of [541, 1440]) {
+    const ctx = await mount(many, { width });
+    try {
+      if (width === 1440) {
+        // Move the header toolbar roving stop to Refine… (after the search box in DOM order).
+        const refine = $(ctx, '.mlv-workflow__refine');
+        refine.focus();
+        refine.click();
+        $(ctx, '.mlv-workflow__close').click();
+      }
+      ctx.app.focusSearch();
+      const input = $(ctx, '.mlv-search .mlv-input');
+      const results = $(ctx, '.mlv-search__results');
+      input.value = 'Match step';
+      input.dispatchEvent(new ctx.window.Event('input', { bubbles: true }));
+      assert.equal(results.hidden, false);
+      const more = results.querySelector('[data-search-more="1"]');
+      assert.ok(more, `${width}px: Show more button exists`);
+
+      const tabEv = keydown(ctx, input, 'Tab');
+      assert.equal(tabEv.defaultPrevented, true, `${width}px: Tab intercepts to reach Show more`);
+      assert.equal(ctx.document.activeElement, more, `${width}px: focus lands on Show more`);
+      assert.equal(results.hidden, false, `${width}px: results stay open`);
+
+      const backEv = keydown(ctx, more, 'Tab', { shiftKey: true });
+      assert.equal(backEv.defaultPrevented, true, `${width}px: Shift+Tab returns to input`);
+      assert.equal(ctx.document.activeElement, input, `${width}px: focus returns to search input`);
+      assert.equal(results.hidden, false);
+
+      // Forward Tab from Show more closes results and focuses the active post-search roving header stop.
+      if (width === 1440) {
+        keydown(ctx, input, 'Tab');
+        assert.equal(ctx.document.activeElement, more);
+        const fwdEv = keydown(ctx, more, 'Tab');
+        assert.equal(fwdEv.defaultPrevented, true, 'forward Tab from Show more intercepts to post-search header stop');
+        assert.equal(results.hidden, true, 'forward Tab from Show more closes results');
+        assert.equal(ctx.document.activeElement, $(ctx, '.mlv-workflow__refine'), 'focus lands on active post-search roving button');
+      }
+
+      // With an active review walk, Escape on Show more closes results without stopping the walk.
+      ctx.app.walk.start('all');
+      assert.equal(ctx.app.walk.active, true);
+      ctx.app.focusSearch();
+      input.value = 'Match step';
+      input.dispatchEvent(new ctx.window.Event('input', { bubbles: true }));
+      const moreDuringWalk = results.querySelector('[data-search-more="1"]');
+      keydown(ctx, input, 'Tab');
+      assert.equal(ctx.document.activeElement, moreDuringWalk);
+      const escEv = keydown(ctx, moreDuringWalk, 'Escape');
+      assert.equal(escEv.defaultPrevented, true);
+      assert.equal(results.hidden, true, `${width}px: Escape closes search results`);
+      assert.equal(ctx.document.activeElement, input, `${width}px: Escape returns focus to search input`);
+      assert.equal(ctx.app.walk.active, true, `${width}px: Escape on Show more does not exit active walk`);
+    } finally {
+      ctx.app.destroy();
+    }
+  }
+});
+
+test('forward Tab from Search Show more at default desktop layout focuses a visible host notice button or falls through to the canvas', async () => {
+  const many = doc(VERIFIED);
+  many.nodes = Array.from({ length: 48 }, (_, i) => ({
+    id: 'step-' + i,
+    label: 'Match step ' + i,
+    phase: i < 24 ? 'data' : 'fit',
+    basis: 'observed',
+    evidence: ['e1'],
+  }));
+  many.edges = [];
+  many.findings = [];
+
+  const ctx = await mount(many, { width: 1440 });
+  try {
+    // At default 1440px, the roving toolbar tab stop stays on .mlv-header__prov (before search).
+    assert.equal($(ctx, '.mlv-header__prov').tabIndex, 0);
+    assert.equal($(ctx, '.mlv-workflow__refine').tabIndex, -1);
+
+    ctx.app.focusSearch();
+    const input = $(ctx, '.mlv-search .mlv-input');
+    const results = $(ctx, '.mlv-search__results');
+    input.value = 'Match step';
+    input.dispatchEvent(new ctx.window.Event('input', { bubbles: true }));
+    const more = results.querySelector('[data-search-more="1"]');
+    assert.ok(more);
+
+    keydown(ctx, input, 'Tab');
+    assert.equal(ctx.document.activeElement, more);
+    const toCanvas = keydown(ctx, more, 'Tab');
+    assert.equal(toCanvas.defaultPrevented, true, 'forward Tab intercepts instead of dropping to body');
+    assert.equal(results.hidden, true);
+    assert.equal(ctx.document.activeElement, $(ctx, '.mlv-canvas'), 'focus lands on canvas when no host notice button is visible');
+
+    // When a visible host notice button exists after the header, forward Tab lands on it.
+    ctx.bridge.send({ v: 1, type: 'stale', files: [{ path: 'data.py', reason: 'changed' }] });
+    ctx.bridge.send({ v: 1, type: 'workflowError', message: 'data.py changed since publication.', codes: ['stale'] });
+    const noticeBtn = $(ctx, '.mlv-hostnotice button:not([hidden])');
+    assert.ok(noticeBtn, 'precondition: host notice displays an action button');
+
+    ctx.app.focusSearch();
+    input.value = 'Match step';
+    input.dispatchEvent(new ctx.window.Event('input', { bubbles: true }));
+    const moreAgain = results.querySelector('[data-search-more="1"]');
+    keydown(ctx, input, 'Tab');
+    assert.equal(ctx.document.activeElement, moreAgain);
+    const toNotice = keydown(ctx, moreAgain, 'Tab');
+    assert.equal(toNotice.defaultPrevented, true);
+    assert.equal(results.hidden, true);
+    assert.equal(ctx.document.activeElement, noticeBtn, 'focus lands on visible host notice button');
+  } finally {
+    ctx.app.destroy();
+  }
+});
+
+test('focusSearch and revealClaim close an open More menu', async () => {
+  const ctx = await mount(doc(), { width: 1440 });
+  try {
+    openMenu(ctx);
+    assert.equal($(ctx, '.mlv-moremenu').hidden, false);
+    ctx.app.focusSearch();
+    assert.equal($(ctx, '.mlv-moremenu').hidden, true, 'focusSearch closes open More menu');
+    assert.equal(ctx.document.activeElement, $(ctx, '.mlv-search .mlv-input'));
+
+    openMenu(ctx);
+    assert.equal($(ctx, '.mlv-moremenu').hidden, false);
+    ctx.app.revealClaim({ kind: 'node', id: 'step' });
+    assert.equal($(ctx, '.mlv-moremenu').hidden, true, 'revealClaim closes open More menu');
+  } finally {
+    ctx.app.destroy();
+  }
+});
+
+test('clearFilters collapses an empty folded search field when searchInput is not focused', async () => {
+  const ctx = await mount(doc(), { width: 900 });
+  try {
+    const header = $(ctx, '.mlv-header');
+    const input = $(ctx, '.mlv-search .mlv-input');
+    const canvas = $(ctx, '.mlv-canvas');
+
+    ctx.app.focusSearch();
+    assert.equal(header.getAttribute('data-search'), 'open');
+    input.value = 'no-such-step';
+    input.dispatchEvent(new ctx.window.Event('input', { bubbles: true }));
+
+    // When focus is inside searchInput, clearFilters keeps the search field open.
+    assert.equal(ctx.document.activeElement, input);
+    ctx.app.clearFilters();
+    assert.equal(header.getAttribute('data-search'), 'open', 'keeps search open while user is focused in searchInput');
+
+    // When focus is outside searchInput, clearFilters collapses the folded field.
+    input.value = 'no-such-step';
+    input.dispatchEvent(new ctx.window.Event('input', { bubbles: true }));
+    canvas.focus();
+    ctx.app.clearFilters();
+    assert.equal(header.getAttribute('data-search'), 'closed', 'collapses folded search when clearing from outside');
+  } finally {
+    ctx.app.destroy();
+  }
+});

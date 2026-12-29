@@ -10,6 +10,11 @@ import subprocess
 import sys
 from pathlib import Path
 
+try:
+    from tools.package_skill import is_link
+except ModuleNotFoundError:  # Direct invocation: tools/ is on sys.path.
+    from package_skill import is_link
+
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN = "claude-plugin"
 # Every file of the Claude Code plugin folder. Any other file there, or a listed file that is
@@ -84,7 +89,9 @@ def plugin_files(root: Path = ROOT) -> set[str]:
     """
     found = set()
     for folder, folders, files in os.walk(root / PLUGIN):
-        links = [name for name in folders if (Path(folder) / name).is_symlink()]
+        links = [name for name in folders if is_link(Path(folder) / name)]
+        if links:
+            folders[:] = [name for name in folders if name not in links]
         if Path(folder).name == "__pycache__":
             files = [name for name in files if not name.endswith(".pyc")]
         found.update((Path(folder) / name).relative_to(root).as_posix() for name in (*files, *links))

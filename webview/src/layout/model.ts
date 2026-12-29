@@ -56,6 +56,8 @@ export class GraphIndex {
    * a stage id that only appears on nodes comes after them.
    */
   private readonly phaseOrder = new Map<string, number>();
+  /** Memoized contained descendant counts, computed iteratively on demand. */
+  private descendantCounts: Map<string, number> | null = null;
 
   constructor(graph: MLGraph) {
     this.graph = graph;
@@ -233,12 +235,16 @@ export class GraphIndex {
    */
   subtreeIssues(id: string, keep: IssuePredicate): Issue[] {
     const inside: string[] = [];
-    const walk = (at: string) => {
+    const members = new Set<string>();
+    const stack: string[] = [id];
+    while (stack.length > 0) {
+      const at = stack.pop()!;
+      if (members.has(at)) continue;
+      members.add(at);
       inside.push(at);
-      for (const child of this.laneChildren(at)) walk(child);
-    };
-    walk(id);
-    const members = new Set(inside);
+      const kids = this.laneChildren(at);
+      for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
+    }
     const seen = new Set<string>();
     const out: Issue[] = [];
     for (const at of inside) {
@@ -258,9 +264,37 @@ export class GraphIndex {
 
   /** How many boxes this one contains — i.e. how many collapsing it hides. */
   descendantCount(id: string): number {
-    let n = 0;
-    for (const child of this.laneChildren(id)) n += 1 + this.descendantCount(child);
-    return n;
+    if (!this.descendantCounts) this.descendantCounts = new Map();
+    const cached = this.descendantCounts.get(id);
+    if (cached !== undefined) return cached;
+    const stack: Array<{ id: string; expanded: boolean }> = [{ id, expanded: false }];
+    const visited = new Set<string>();
+    while (stack.length > 0) {
+      const top = stack[stack.length - 1];
+      if (this.descendantCounts.has(top.id)) {
+        stack.pop();
+        continue;
+      }
+      if (!top.expanded) {
+        top.expanded = true;
+        visited.add(top.id);
+        const kids = this.laneChildren(top.id);
+        for (let i = kids.length - 1; i >= 0; i--) {
+          const child = kids[i];
+          if (!this.descendantCounts.has(child) && !visited.has(child)) {
+            stack.push({ id: child, expanded: false });
+          }
+        }
+      } else {
+        stack.pop();
+        let n = 0;
+        for (const child of this.laneChildren(top.id)) {
+          n += 1 + (this.descendantCounts.get(child) || 0);
+        }
+        this.descendantCounts.set(top.id, n);
+      }
+    }
+    return this.descendantCounts.get(id) || 0;
   }
 
   /**

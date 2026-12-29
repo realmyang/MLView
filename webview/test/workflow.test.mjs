@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { loadBundle, recordingBridge } from './helpers.mjs';
+import { join } from 'node:path';
+import { build } from 'esbuild';
+import { loadBundle, recordingBridge, WEBVIEW_ROOT } from './helpers.mjs';
 
 /** A posted request without its generated `requestId`, which is checked separately. */
 function withoutRequestId(message) {
@@ -437,4 +439,210 @@ test('authored selection survives a revision update, and an old scope is ignored
   assert.ok(ctx.document.querySelector('[data-node-id="step"]'));
   assert.ok(ctx.document.querySelector('[data-node-id="dataset"]'), 'a saved scope draws nothing less');
   app.destroy();
+});
+
+test('Object.prototype edge and node kinds preserve authored strings and bundled whitespace kinds never inject CSS classes', async () => {
+  const { outputFiles } = await build({
+    stdin: {
+      contents: "export { authoredGlyphKind, kindPath } from './icons.ts';",
+      resolveDir: join(WEBVIEW_ROOT, 'src'),
+      loader: 'ts',
+    },
+    bundle: true,
+    write: false,
+    format: 'esm',
+    platform: 'node',
+  });
+  const icons = await import('data:text/javascript;base64,' + Buffer.from(outputFiles[0].text).toString('base64'));
+  assert.equal(icons.authoredGlyphKind('constructor', 'observed'), 'step');
+  assert.equal(icons.authoredGlyphKind('toString', 'observed'), 'step');
+  assert.equal(icons.authoredGlyphKind('model constructor', 'observed'), 'model');
+  assert.equal(typeof icons.kindPath('constructor'), 'string');
+  assert.doesNotMatch(icons.kindPath('constructor'), /native code/);
+  assert.doesNotMatch(icons.kindPath('toString'), /native code/);
+
+  const doc = {
+    workflowVersion: '1.0',
+    title: 'Prototype and whitespace kinds',
+    producer: { kind: 'host-llm', host: 'codex', model: 'gpt-test' },
+    revision: { id: 'proto-kinds-r1' },
+    request: { question: 'Check kind lookups', scope: 'src/' },
+    phases: [{ id: 'p0', label: 'Load' }, { id: 'p1', label: 'Train' }],
+    nodes: [
+      { id: 'a1', label: 'Alpha', phase: 'p0', kind: 'constructor', basis: 'observed', evidence: ['e0'] },
+      { id: 'a2', label: 'Beta', phase: 'p0', kind: 'model constructor', basis: 'observed', evidence: ['e0'] },
+      { id: 'a3', label: 'Gamma', phase: 'p0', kind: 'toString', basis: 'observed', evidence: ['e0'] },
+      { id: 'b1', label: 'Delta', phase: 'p1', basis: 'observed', evidence: ['e0'] },
+      { id: 'b2', label: 'Epsilon', phase: 'p1', basis: 'observed', evidence: ['e0'] },
+      { id: 'b3', label: 'Zeta', phase: 'p1', basis: 'observed', evidence: ['e0'] },
+    ],
+    edges: [
+      { id: 'e-ctor', source: 'a1', target: 'a2', label: 'ctor edge', kind: 'constructor', basis: 'observed', evidence: ['e0'] },
+      { id: 'e-str', source: 'a2', target: 'a3', label: 'str edge', kind: 'toString', basis: 'observed', evidence: ['e0'] },
+      { id: 'eb1', source: 'a1', target: 'b1', label: 'b1', kind: 'custom has-issue', basis: 'observed', evidence: ['e0'] },
+      { id: 'eb2', source: 'a2', target: 'b2', label: 'b2', kind: 'custom has-issue', basis: 'observed', evidence: ['e0'] },
+      { id: 'eb3', source: 'a3', target: 'b3', label: 'b3', kind: 'custom has-issue', basis: 'observed', evidence: ['e0'] },
+    ],
+    findings: [],
+    evidence: [{ id: 'e0', file: 'src/train.py', line: 1, endLine: 1, quote: 'run()' }],
+    coverage: { status: 'scoped', summary: 'scoped', inspectedFiles: ['src/train.py'], limitations: [] },
+  };
+  const ctx = await loadBundle();
+  const graph = ctx.MLView.normalizeWorkflow(doc);
+  assert.equal(graph.edges.find((e) => e.id === 'e-ctor').kind, 'constructor');
+  assert.equal(graph.edges.find((e) => e.id === 'e-str').kind, 'toString');
+
+  const root = ctx.document.getElementById('mlview-root');
+  const app = ctx.MLView.mountWorkflow(root, doc, recordingBridge(ctx.window, 'vscode'));
+  try {
+    const ctorEdge = root.querySelector('.mlv-edge[data-edge-id="e-ctor"]');
+    assert.ok(ctorEdge);
+    assert.equal(ctorEdge.getAttribute('data-edge-kind'), 'constructor');
+    const hit = ctorEdge.querySelector('.mlv-edge__hit');
+    assert.doesNotMatch(hit.getAttribute('aria-label') || '', /native code/);
+    app.select({ kind: 'edge', id: 'e-ctor' }, { tab: 'inspector' });
+    const panelText = root.querySelector('.mlv-rail__panel:not([hidden])').textContent;
+    assert.doesNotMatch(panelText, /native code/);
+    assert.match(panelText, /constructor/);
+    for (const path of root.querySelectorAll('.mlv-node svg path')) {
+      assert.doesNotMatch(path.getAttribute('d') || '', /native code/);
+    }
+    const bundle = root.querySelector('.mlv-bundle');
+    assert.ok(bundle, 'three inter-phase edges form a bundle');
+    assert.equal(bundle.classList.contains('has-issue'), false, 'whitespace edge kind does not inject has-issue class');
+    assert.equal(bundle.classList.contains('mlv-bundle--unknown'), true);
+  } finally {
+    app.destroy();
+  }
+});
+
+test('opening ShortcutSheet or focusing search closes an open Refine popover so only one modal dialog stays open', async () => {
+  const ctx = await loadBundle();
+  const root = ctx.document.getElementById('mlview-root');
+  const app = ctx.MLView.mountWorkflow(root, workflow(), recordingBridge(ctx.window, 'vscode'));
+  try {
+    const openDialogs = () => Array.from(root.querySelectorAll('[role="dialog"][aria-modal="true"]')).filter((el) => !el.hidden && !el.closest('[hidden]'));
+    const refine = root.querySelector('.mlv-workflow__refine');
+    const composer = root.querySelector('.mlv-workflow__composer');
+
+    refine.click();
+    assert.equal(composer.hidden, false);
+    assert.equal(openDialogs().length, 1);
+
+    app.toggleShortcuts(true);
+    assert.equal(app.sheet.open, true);
+    assert.equal(composer.hidden, true, 'opening ShortcutSheet closes Refine popover');
+    assert.equal(openDialogs().length, 1, 'only one aria-modal dialog is open');
+
+    app.toggleShortcuts(false);
+    refine.click();
+    assert.equal(composer.hidden, false);
+
+    app.focusSearch();
+    assert.equal(composer.hidden, true, 'focusSearch closes Refine popover');
+    assert.equal(ctx.document.activeElement, root.querySelector('.mlv-search .mlv-input'));
+  } finally {
+    app.destroy();
+  }
+});
+
+test('normalizeWorkflow guards missing arrays and normalizes unknown finding severity', async () => {
+  const { MLView } = await loadBundle();
+  const doc = workflow('norm-r1');
+  doc.findings[0].severity = 'critical';
+  delete doc.nodes[0].evidence;
+  delete doc.edges[0].evidence;
+  delete doc.findings[0].counterEvidence;
+  const graph = MLView.normalizeWorkflow(doc);
+  assert.equal(graph.issues[0].severity, 'low');
+  assert.equal(graph.stats.issues.low, 1);
+  assert.deepEqual(Array.from(graph.nodes[0].evidenceLocs), []);
+});
+
+test('Refine popover dismisses on outside pointerdown, More menu open, and direct search focus across refreshes', async () => {
+  const ctx = await loadBundle();
+  const root = ctx.document.getElementById('mlview-root');
+  const app = ctx.MLView.mountWorkflow(root, workflow('r1'), recordingBridge(ctx.window, 'vscode'));
+  try {
+    const composer = () => root.querySelector('.mlv-workflow__composer');
+    const refine = () => root.querySelector('.mlv-workflow__refine');
+
+    // Outside pointerdown on canvas dismisses Refine and clears modal state.
+    refine().click();
+    assert.equal(composer().hidden, false);
+    assert.equal(app.modalOpen(), true);
+    root.querySelector('.mlv-canvas').dispatchEvent(new ctx.window.Event('pointerdown', { bubbles: true }));
+    assert.equal(composer().hidden, true);
+    assert.equal(app.modalOpen(), false);
+
+    // Clicking Challenge in the Selection pane still opens Refine with challenge intent.
+    app.select({ kind: 'node', id: 'step' }, { tab: 'inspector' });
+    refine().click();
+    const challenge = root.querySelector('.mlv-rail__panel:not([hidden]) .mlv-insp__challenge');
+    challenge.dispatchEvent(new ctx.window.Event('pointerdown', { bubbles: true }));
+    challenge.click();
+    assert.equal(composer().hidden, false);
+    assert.equal(root.querySelector('.mlv-workflow__intent').value, 'challenge');
+
+    // Opening the More menu dismisses Refine.
+    root.querySelector('.mlv-btn--more').click();
+    assert.equal(composer().hidden, true);
+    root.querySelector('.mlv-btn--more').click();
+
+    // Direct focus/typing into the search input dismisses Refine so results are never occluded.
+    refine().click();
+    assert.equal(composer().hidden, false);
+    const searchInput = root.querySelector('.mlv-search .mlv-input');
+    searchInput.focus();
+    searchInput.value = 'Update';
+    searchInput.dispatchEvent(new ctx.window.Event('input', { bubbles: true }));
+    assert.equal(composer().hidden, true);
+    assert.equal(app.modalOpen(), false);
+    assert.equal(root.querySelector('.mlv-search__results').hidden, false);
+
+    // Multiple document refreshes keep a single working outside-click dismissal handler.
+    app.setWorkflow(workflow('r2'));
+    app.setWorkflow(workflow('r3'));
+    refine().click();
+    assert.equal(composer().hidden, false);
+    root.querySelector('.mlv-canvas').dispatchEvent(new ctx.window.Event('pointerdown', { bubbles: true }));
+    assert.equal(composer().hidden, true);
+  } finally {
+    app.destroy();
+  }
+});
+
+test('closing Refine composer clears stale failure status across both close paths', async () => {
+  const ctx = await loadBundle();
+  const root = ctx.document.getElementById('mlview-root');
+  const bridge = recordingBridge(ctx.window, 'vscode');
+  const app = ctx.MLView.mountWorkflow(root, workflow('r1'), bridge);
+  try {
+    const refine = () => root.querySelector('.mlv-workflow__refine');
+    const composer = () => root.querySelector('.mlv-workflow__composer');
+    const status = () => root.querySelector('.mlv-workflow__status');
+
+    // 1. Close via closeComposer (close button).
+    refine().click();
+    composer().dispatchEvent(new ctx.window.Event('submit', { bubbles: true, cancelable: true }));
+    const req1 = bridge.posted.findLast((m) => m.type === 'refineWorkflow');
+    bridge.send({ v: 1, type: 'actionResult', requestId: req1.requestId, action: 'refineWorkflow', outcome: 'failed', message: 'clipboard unavailable' });
+    assert.equal(status().textContent, 'clipboard unavailable');
+    root.querySelector('.mlv-workflow__close').click();
+    assert.equal(composer().hidden, true);
+    refine().click();
+    assert.equal(status().textContent, '', 'stale error cleared after closeComposer');
+
+    // 2. Close via Refine button toggle.
+    composer().dispatchEvent(new ctx.window.Event('submit', { bubbles: true, cancelable: true }));
+    const req2 = bridge.posted.findLast((m) => m.type === 'refineWorkflow');
+    bridge.send({ v: 1, type: 'actionResult', requestId: req2.requestId, action: 'refineWorkflow', outcome: 'failed', message: 'stale revision' });
+    assert.equal(status().textContent, 'stale revision');
+    refine().click();
+    assert.equal(composer().hidden, true);
+    refine().click();
+    assert.equal(status().textContent, '', 'stale error cleared after toggle-close');
+  } finally {
+    app.destroy();
+  }
 });

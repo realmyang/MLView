@@ -676,11 +676,14 @@ function appendMembers(parent: HTMLElement, node: MLNode, s: SelectionPaneState,
 function appendGroupFlow(parent: HTMLElement, node: MLNode, s: SelectionPaneState, cb: SelectionPaneCallbacks): void {
   const index = s.index;
   const inside = new Set<string>();
-  const walk = (id: string) => {
+  const stack: string[] = [node.id];
+  while (stack.length > 0) {
+    const id = stack.pop()!;
+    if (inside.has(id)) continue;
     inside.add(id);
-    for (const child of index.laneChildren(id)) walk(child);
-  };
-  walk(node.id);
+    const kids = index.laneChildren(id);
+    for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
+  }
   const incoming: MLEdge[] = [];
   const outgoing: MLEdge[] = [];
   for (const edge of index.graph.edges) {

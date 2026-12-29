@@ -43,6 +43,8 @@ export interface Palette {
   sevHighInk: string;
   sevMediumInk: string;
   sevLowInk: string;
+  sevMediumMarker: string;
+  sevMediumMarkerInk: string;
   stageUnknown: string;
   /**
    * A card's border, about 3:1 against the canvas (`--mlv-node-edge`, a mix of the
@@ -76,6 +78,8 @@ export const PALETTE_TOKENS: Record<string, string> = {
   sevHighInk: '--mlv-sev-high-ink',
   sevMediumInk: '--mlv-sev-medium-ink',
   sevLowInk: '--mlv-sev-low-ink',
+  sevMediumMarker: '--mlv-sev-medium-marker',
+  sevMediumMarkerInk: '--mlv-sev-medium-marker-ink',
   stageUnknown: '--mlv-stage-unknown',
   nodeEdge: '--mlv-node-edge',
 };
@@ -90,7 +94,7 @@ export const PHASE_TOKENS = ['--mlv-phase-0', '--mlv-phase-1', '--mlv-phase-2', 
  * when the live value is not a literal.
  */
 export const EDGE_MIX: Record<ThemeKind, number> = { light: 0.64, dark: 0.54, hc: 1 };
-export const NODE_EDGE_MIX: Record<ThemeKind, number> = { light: 0.58, dark: 0.46, hc: 1 };
+export const NODE_EDGE_MIX: Record<ThemeKind, number> = { light: 0.58, dark: 0.52, hc: 1 };
 
 /**
  * Muted text (`--mlv-text-3`) in a light theme is the text colour mixed into the card
@@ -230,6 +234,8 @@ const LIGHT: Palette = {
   sevHighInk: '#FFFFFF',
   sevMediumInk: '#3A2500',
   sevLowInk: '#FFFFFF',
+  sevMediumMarker: '',
+  sevMediumMarkerInk: '',
   stageUnknown: '#7A8090',
   nodeEdge: '',
   phases: ['#00796B', '#6A4FB3', '#0A693C', '#A0388F', '#558B2F', '#0B7F99', '#546E7A', '#1F6FB2'],
@@ -263,10 +269,10 @@ const DARK_OVERRIDES: Partial<Palette> = {
 };
 
 /**
- * High contrast drops every wash and every hue that is not load-bearing. It
- * does NOT redeclare the severity hues, so those stay exactly as the light
- * branch declares them — which is why this is an override map rather than a
- * third full table. Phases have no hue there: every tone is the contrast border.
+ * High contrast drops every wash and every hue that is not load-bearing. Standalone HC uses
+ * black surfaces (`#000000`) and high-luminance severity fallbacks (`#FF6169`, `#F2B03C`,
+ * `#6E96FF`), matching `tokens.css`; VS Code Light HC overrides them via `--vscode-*` tokens.
+ * Phases have no hue there: every tone is the contrast border.
  */
 const HC_OVERRIDES: Partial<Palette> = {
   phases: ['#FFFFFF', '#FFFFFF', '#FFFFFF', '#FFFFFF', '#FFFFFF', '#FFFFFF', '#FFFFFF', '#FFFFFF'],
@@ -280,6 +286,12 @@ const HC_OVERRIDES: Partial<Palette> = {
   text3: '#FFFFFF',
   link: '#6BB7FF',
   edge: '#FFFFFF',
+  sevHigh: '#FF6169',
+  sevMedium: '#F2B03C',
+  sevLow: '#6E96FF',
+  sevHighInk: '#1A0405',
+  sevMediumInk: '#2A1A00',
+  sevLowInk: '#0B1020',
   laneTint: 0,
   groupTint: 0,
 };
@@ -310,10 +322,19 @@ function derive(palette: Palette, theme: ThemeKind): Palette {
   if (theme === 'hc') {
     palette.edge = palette.border;
     palette.nodeEdge = palette.border;
+    palette.sevMediumMarker = palette.sevMedium;
+    palette.sevMediumMarkerInk = palette.sevMediumInk;
     return palette;
   }
   palette.edge = mixHex(palette.text, palette.bg, EDGE_MIX[theme]) || palette.edge;
   palette.nodeEdge = mixHex(palette.text, palette.bg, NODE_EDGE_MIX[theme]) || palette.border;
+  if (theme === 'light') {
+    palette.sevMediumMarker = mixHex(palette.sevMedium, palette.text, 0.6) || palette.sevMedium;
+    palette.sevMediumMarkerInk = palette.bg;
+  } else {
+    palette.sevMediumMarker = palette.sevMedium;
+    palette.sevMediumMarkerInk = palette.sevMediumInk;
+  }
   const levels = theme === 'light' ? lightTextLevels(palette.text, palette.surface) : darkTextLevels(palette.text);
   if (levels) {
     palette.text2 = levels.text2;
@@ -366,14 +387,14 @@ export function resolveColorMix(value: string): string {
 
 export function severityColor(palette: Palette, severity: string | null): string {
   if (severity === 'high') return palette.sevHigh;
-  if (severity === 'medium') return palette.sevMedium;
+  if (severity === 'medium') return palette.sevMediumMarker;
   if (severity === 'low') return palette.sevLow;
   return palette.edge;
 }
 
 export function severityInk(palette: Palette, severity: string | null): string {
   if (severity === 'high') return palette.sevHighInk;
-  if (severity === 'medium') return palette.sevMediumInk;
+  if (severity === 'medium') return palette.sevMediumMarkerInk;
   return palette.sevLowInk;
 }
 
@@ -418,6 +439,8 @@ export function resolvePalette(root: Element | null, theme: ThemeKind): Palette 
   if (!resolved.has('nodeEdge')) out.nodeEdge = derived.nodeEdge;
   if (!resolved.has('text2')) out.text2 = derived.text2;
   if (!resolved.has('text3')) out.text3 = derived.text3;
+  if (!resolved.has('sevMediumMarker')) out.sevMediumMarker = derived.sevMediumMarker;
+  if (!resolved.has('sevMediumMarkerInk')) out.sevMediumMarkerInk = derived.sevMediumMarkerInk;
   for (const field of Object.keys(TINT_TOKENS)) {
     const value = clean(style.getPropertyValue(TINT_TOKENS[field]));
     const n = value ? Number(value) : NaN;

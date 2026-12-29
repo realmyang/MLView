@@ -297,23 +297,41 @@ function laneBand(
   const numX = lane.x + 26;
   out.push(text(numText, numX, baseline, { size: FS_LANE, fill: palette.text2, weight: 650 }));
   const labelX = numX + width(numText, FS_LANE, false, true) + 6;
+  const rawLabel = lane.label || lane.id;
+  const fullLabelW = width(rawLabel, FS_LANE, false, true);
   const total = countsTotal(counts);
+  const clustW = total > 0 ? clusterWidth(counts, 13) : 0;
   const unit = total > 0 ? '· ' + phaseFindingsText(total) : '';
   const unitW = unit ? width(unit, FS_COUNT, false, false) : 0;
   const steps = stepsText(lane.nodeCount);
   const stepsW = width(steps, FS_COUNT, false, false);
-  // The label gives way first, as the DOM header's flex row lets it.
-  const budget = Math.max(40, lane.x + lane.w - 12 - labelX - stepsW - 10 - (unit ? unitW + 96 : 0));
-  const labelText = ellipsise(lane.label || lane.id, budget, FS_LANE, false, true);
-  out.push(text(labelText, labelX, baseline, { size: FS_LANE, fill: palette.text, weight: 650 }));
-  const countX = labelX + width(labelText, FS_LANE, false, true) + 10;
-  out.push(text(steps, countX, baseline, { size: FS_COUNT, fill: palette.text3 }));
+  const right = lane.x + lane.w - 12;
+  const fixedW = 10 + stepsW + (total > 0 ? 10 + clustW : 0);
+  const avail = Math.max(0, right - labelX - fixedW);
+  let shownUnit = '';
+  let shownUnitW = 0;
   if (unit) {
+    // The optional unit phrase yields first in a narrow lane (styles/canvas.css `.mlv-lane__unit`).
+    const unitRoom = avail - fullLabelW - 6;
+    if (unitRoom >= unitW) {
+      shownUnit = unit;
+      shownUnitW = unitW;
+    } else if (unitRoom >= 24) {
+      shownUnit = ellipsise(unit, unitRoom, FS_COUNT, false, false);
+      shownUnitW = width(shownUnit, FS_COUNT, false, false);
+    }
+  }
+  const labelBudget = Math.max(0, avail - (shownUnit ? shownUnitW + 6 : 0));
+  const minLabelW = width((rawLabel[0] || '') + '…', FS_LANE, false, true);
+  const labelText = labelBudget >= minLabelW ? ellipsise(rawLabel, labelBudget, FS_LANE, false, true) : '';
+  if (labelText) out.push(text(labelText, labelX, baseline, { size: FS_LANE, fill: palette.text, weight: 650 }));
+  const countX = labelText ? labelX + width(labelText, FS_LANE, false, true) + 10 : labelX;
+  out.push(text(steps, countX, baseline, { size: FS_COUNT, fill: palette.text3 }));
+  if (total > 0) {
     // The numbers name their unit: the findings that touch this phase, where a finding that
     // touches two phases counts in each. Their total leads the phrase, after the per-severity numbers.
-    const right = lane.x + lane.w - 12;
-    out.push(text(unit, right - unitW, baseline, { size: FS_COUNT, fill: palette.text3 }));
-    out.push(cluster(counts, right - unitW - 6, lane.y + lane.headerH / 2, 13, palette, hc));
+    if (shownUnit) out.push(text(shownUnit, right - shownUnitW, baseline, { size: FS_COUNT, fill: palette.text3 }));
+    out.push(cluster(counts, shownUnit ? right - shownUnitW - 6 : right, lane.y + lane.headerH / 2, 13, palette, hc));
   }
   out.push('</g>');
   return out.join('');
@@ -342,14 +360,15 @@ function nodeCard(
     (visual.phase !== undefined ? ' data-phase-index="' + visual.phase + '"' : '') +
     (n.basis ? ' data-basis="' + esc(n.basis) + '"' : '');
   const out: string[] = ['<g' + attrs + '>'];
-  out.push('<title>' + esc(ariaLabelFor(visual as any)) + '</title>');
+  out.push('<title>' + esc(ariaLabelFor({ ...visual, stale: false } as any)) + '</title>');
 
-  const stroke = visual.stale ? palette.sevMedium : top ? severityColor(palette, top) : dash ? palette.text2 : palette.nodeEdge;
+  // Static exports omit ephemeral workspace freshness marks, matching edges and revision diffs.
+  const stroke = top ? severityColor(palette, top) : dash ? palette.text2 : palette.nodeEdge;
   const linecap = basisLinecap(n.basis);
   out.push(
     '<rect x="' + num(box.x) + '" y="' + num(box.y) + '" width="' + num(box.w) + '" height="' + num(box.h) +
       '" rx="' + CARD_R + '" fill="' + esc(palette.surface) + '" stroke="' + esc(stroke) +
-      '" stroke-width="' + (dash ? 1.5 : 1) + '"' + (top && !visual.stale ? ' stroke-opacity="0.75"' : '') +
+      '" stroke-width="' + (dash ? 1.5 : 1) + '"' +
       (dash ? ' stroke-dasharray="' + dash + '" stroke-linecap="' + linecap + '"' : '') + '/>',
   );
   out.push(
@@ -496,7 +515,7 @@ function groupFrame(
     '<g data-node-id="' + esc(n.id) + '" data-group="1" data-stage="' + esc(n.stage || 'unknown') + '"' +
       (top ? ' data-sev="' + esc(top) + '"' : '') + (n.basis ? ' data-basis="' + esc(n.basis) + '"' : '') + '>',
   ];
-  out.push('<title>' + esc(ariaLabelFor(visual as any)) + '</title>');
+  out.push('<title>' + esc(ariaLabelFor({ ...visual, stale: false } as any)) + '</title>');
   // A neutral frame, solid unless the group itself is inferred (dashed) or unresolved
   // (dotted) — the same code the cards use. No phase colour: on screen it is on the cards only.
   const linecap = basisLinecap(n.basis);
@@ -509,21 +528,28 @@ function groupFrame(
   out.push(glyphPath(kindPath(nodeGlyphKind(n, false)), box.x + 8, iconY, 14 / 16, palette.text2, 1.3));
   const nameX = box.x + 28;
   const baseline = box.y + GROUP_HEADER_H / 2 + 4;
-  // The name's budget is the box width less 96 px, room for the count pill, or
-  // less 170 px when a severity cluster sits at the header's right end too.
-  const nameBudget = Math.max(40, box.w - (top ? 170 : 96));
-  const name = ellipsise(n.label || n.qualname, nameBudget, FS_GROUP, false, true);
-  out.push(text(name, nameX, baseline, { size: FS_GROUP, fill: palette.text, weight: 650 }));
   const countText = stepsText(visual.descendants);
   const countW = width(countText, FS_COUNT, false, false) + 12;
-  const countX = nameX + width(name, FS_GROUP, false, true) + 8;
+  const basisLabel = basisTagText(n.basis);
+  const basisW = basisLabel ? width(basisLabel, FS_TAG, false, false) + 8 : 0;
+  const clustW = top ? clusterWidth(visual.counts, 13) : 0;
+  const right = box.x + box.w - 10;
+  const clusterLeft = top ? right - clustW : right;
+  // Reserve actual widths for the step pill, optional basis tag, and right-aligned severity cluster.
+  const siblingsW = 8 + countW + (basisW ? 6 + basisW : 0) + (top ? 8 : 0);
+  const nameBudget = Math.max(0, clusterLeft - nameX - siblingsW);
+  const rawName = n.label || n.qualname;
+  const minNameW = width((rawName[0] || '') + '…', FS_GROUP, false, true);
+  const name = nameBudget >= minNameW ? ellipsise(rawName, nameBudget, FS_GROUP, false, true) : '';
+  if (name) out.push(text(name, nameX, baseline, { size: FS_GROUP, fill: palette.text, weight: 650 }));
+  const countX = name ? nameX + width(name, FS_GROUP, false, true) + 8 : nameX;
   out.push(
     '<rect x="' + num(countX) + '" y="' + num(baseline - 11) + '" width="' + num(countW) +
       '" height="15" rx="7.5" fill="' + esc(palette.surface2) + '"/>',
   );
   out.push(text(countText, countX + 6, baseline, { size: FS_COUNT, fill: palette.text2 }));
   out.push(basisTagMarkup(n.basis, countX + countW + 6, baseline - 3.5, palette));
-  if (top) out.push(cluster(visual.counts, box.x + box.w - 10, box.y + GROUP_HEADER_H / 2, 13, palette, hc));
+  if (top) out.push(cluster(visual.counts, right, box.y + GROUP_HEADER_H / 2, 13, palette, hc));
   out.push('</g>');
   return out.join('');
 }
@@ -573,8 +599,7 @@ function edgeMarkup(
     '<path data-edge-id="' + esc(r.id) + '" data-edge-ids="' + esc(r.ids.join(' ')) +
       '" d="' + esc(r.d) + '" fill="none" stroke="' + esc(colour) + '" stroke-width="' + num(strokeW) +
       '" stroke-linecap="' + linecap + '" stroke-linejoin="round"' +
-      (dash ? ' stroke-dasharray="' + dash + '"' : '') +
-      (visual.severity ? ' stroke-opacity="0.85"' : '') + '/>',
+      (dash ? ' stroke-dasharray="' + dash + '"' : '') + '/>',
   );
   out.push(arrowHead(r.points, colour));
 

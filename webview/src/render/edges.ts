@@ -57,7 +57,7 @@ export function normalizeEdgeKind(kind: string | undefined): string {
   const raw = String(kind || '').trim();
   if (!raw) return 'unknown';
   const key = raw.toLowerCase().replace(/[\s_-]+/g, ' ');
-  return EDGE_SYNONYMS[key] || raw;
+  return Object.prototype.hasOwnProperty.call(EDGE_SYNONYMS, key) ? EDGE_SYNONYMS[key] : raw;
 }
 
 /** What a reader is told an edge's kind is: never the adapter's `unknown`. */

@@ -157,6 +157,7 @@ const recorded = {
   /** `workspace.onDidSaveNotebookDocument` listeners, so a test can fire a notebook save. */
   notebookSaveListeners: [],
   changeListeners: [],
+  closeListeners: [],
   folderListeners: [],
   themeListeners: [],
   /** Every showSaveDialog option bag, every quick pick, and every file written. */
@@ -170,6 +171,8 @@ const recorded = {
   watchers: [],
   /** workspace.onDidChangeNotebookDocument listeners. */
   notebookChangeListeners: [],
+  /** workspace.onDidCloseNotebookDocument listeners. */
+  notebookCloseListeners: [],
   /** Every createTextEditorDecorationType: {options, disposed}. */
   decorationTypes: [],
   /** Every showNotebookDocument call: {notebook, options, editor}. */
@@ -762,7 +765,9 @@ const vscode = {
     onDidSaveTextDocument: recordingEvent(recorded.saveListeners),
     onDidSaveNotebookDocument: recordingEvent(recorded.notebookSaveListeners),
     onDidChangeTextDocument: recordingEvent(recorded.changeListeners),
+    onDidCloseTextDocument: recordingEvent(recorded.closeListeners),
     onDidChangeNotebookDocument: recordingEvent(recorded.notebookChangeListeners),
+    onDidCloseNotebookDocument: recordingEvent(recorded.notebookCloseListeners),
     onDidChangeWorkspaceFolders: recordingEvent(recorded.folderListeners),
     /**
      * Like VS Code: splice the folder list, then fire onDidChangeWorkspaceFolders on a later turn.
@@ -937,6 +942,22 @@ const vscode = {
       dirtyNotebooks.delete(key);
     }
   },
+  /** Close an open text document (discarding unsaved edits) and fire onDidCloseTextDocument. */
+  __closeDocument(fsPath) {
+    const key = docKey(fsPath);
+    documents.delete(key);
+    dirtyDocuments.delete(key);
+    const doc = { uri: Uri.file(fsPath), isDirty: false };
+    for (const listener of [...recorded.closeListeners]) listener(doc);
+  },
+  /** Close an open notebook (discarding unsaved edits) and fire onDidCloseNotebookDocument. */
+  __closeNotebook(fsPath) {
+    const key = docKey(fsPath);
+    dirtyNotebooks.delete(key);
+    notebookDocuments = notebookDocuments.filter((nb) => docKey(nb.uri.fsPath) !== key);
+    const nb = { uri: Uri.file(fsPath), isDirty: false };
+    for (const listener of [...recorded.notebookCloseListeners]) listener(nb);
+  },
   /** Fire a file-system watcher event (`change`, `create` or `delete`) for one path. */
   __fireWatcher(kind, fsPath) {
     if (!['change', 'create', 'delete'].includes(kind)) throw new Error(`unknown watcher event: ${kind}`);
@@ -1079,6 +1100,7 @@ const vscode = {
     dirtyNotebooks.clear();
     recorded.watchers.length = 0;
     recorded.notebookChangeListeners.length = 0;
+    recorded.notebookCloseListeners.length = 0;
     lowercaseDriveLetters = false;
     recorded.serializers.clear();
     notebookDocuments = [];
@@ -1090,6 +1112,7 @@ const vscode = {
       'saveListeners',
       'notebookSaveListeners',
       'changeListeners',
+      'closeListeners',
       'folderListeners',
       'themeListeners'
     ]) {

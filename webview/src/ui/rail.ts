@@ -44,6 +44,9 @@ export interface RailCallbacks {
   onOpen(loc: Loc | RelatedLoc, focusEditor?: boolean): void;
   /** The docked rail's grip: a new width. */
   onResize(width: number): void;
+  /** The docked rail's current and maximum widths in pixels, for the separator's ARIA value. */
+  dockedWidth?(): number;
+  dockedWidthMax?(): number;
   /** The Outline's phase rows jump to a phase: its first card is selected and centred (`App.selectLane`). */
   onSelectLane(laneId: string): void;
   /** Left/Right in the Outline collapses the same group the canvas draws. */
@@ -127,6 +130,8 @@ export class Rail {
   private current: RailTab = 'about';
   private mode: 'docked' | 'sheet' = 'docked';
   private open = true;
+  private dockedW = 360;
+  private dockedMax = 560;
   /**
    * The claim the Selection pane was last built for (kind, id and revision). A new claim starts the
    * pane at its top, so its title shows: the pane is one scroller kept across claims, and without
@@ -238,6 +243,20 @@ export class Rail {
     this.applyShape();
   }
 
+  /** Publish the docked rail's current width and clamped maximum on the focusable separator. */
+  setDockedWidth(width: number, max?: number): void {
+    const bound = Math.max(280, Math.min(560, Math.round(max !== undefined ? max : this.cb.dockedWidthMax ? this.cb.dockedWidthMax() : this.dockedMax)));
+    const clamped = Math.max(280, Math.min(bound, Math.round(width)));
+    this.dockedW = clamped;
+    this.dockedMax = bound;
+    if (this.mode === 'docked') {
+      this.grip.setAttribute('aria-valuemin', '280');
+      this.grip.setAttribute('aria-valuemax', String(bound));
+      this.grip.setAttribute('aria-valuenow', String(clamped));
+      this.grip.setAttribute('aria-valuetext', clamped + ' pixels wide');
+    }
+  }
+
   /**
    * The open sheet's height, as a share of the height it shares with the canvas. The handle reports
    * the height the stylesheet draws: no more than the canvas floor leaves.
@@ -303,7 +322,9 @@ export class Rail {
       this.grip.setAttribute('aria-valuemin', '25');
       this.setSheetFraction(this.cb.sheetFraction());
     } else {
-      for (const name of ['aria-valuemin', 'aria-valuemax', 'aria-valuenow', 'aria-valuetext']) this.grip.removeAttribute(name);
+      const width = this.cb.dockedWidth ? this.cb.dockedWidth() : this.dockedW;
+      const max = this.cb.dockedWidthMax ? this.cb.dockedWidthMax() : this.dockedMax;
+      this.setDockedWidth(width, max);
     }
     this.chevron.hidden = !sheet;
     this.chevron.setAttribute('aria-expanded', this.open ? 'true' : 'false');
@@ -394,7 +415,8 @@ export class Rail {
         ev.preventDefault();
         return;
       }
-      const cur = this.root.getBoundingClientRect().width || 360;
+      const rectW = this.root.getBoundingClientRect().width;
+      const cur = rectW > 0 ? rectW : this.cb.dockedWidth ? this.cb.dockedWidth() : this.dockedW;
       if (ev.key === 'ArrowLeft') this.cb.onResize(cur + 16);
       else if (ev.key === 'ArrowRight') this.cb.onResize(cur - 16);
       else return;
@@ -447,6 +469,7 @@ export class Rail {
     if (!active || typeof active.closest !== 'function' || !this.root.contains(active)) {
       return () => undefined;
     }
+    const sourceTab = this.current;
     const inPanel = active.closest('[role="tabpanel"]') as HTMLElement | null;
     const fallback = () => {
       if (!inPanel || active.isConnected) return;
@@ -470,14 +493,19 @@ export class Rail {
           ? 'data-outline-lane'
           : 'data-relation-id';
     const value = owner.getAttribute(attr) || '';
+    const selector = attr === 'data-issue-id' ? '[data-issue-id][role="option"]' : '[' + attr + ']';
     return () => {
-      const next = this.root.querySelector('[' + attr + '="' + value + '"]') as HTMLElement | null;
+      if (this.current !== sourceTab) {
+        fallback();
+        return;
+      }
+      const panel = this.panels.get(sourceTab);
+      if (!panel || panel.hidden) return;
+      const next = (Array.from(panel.querySelectorAll(selector)) as HTMLElement[]).find((el) => el.getAttribute(attr) === value) || null;
       if (!next) {
         fallback();
         return;
       }
-      const panel = next.closest('[role="tabpanel"]') as HTMLElement | null;
-      if (panel?.hidden) return;
       // Moving the tab stop with the focus keeps the roving tabindex honest.
       const composite = next.closest('[role="tree"], [role="listbox"]');
       if (composite) {

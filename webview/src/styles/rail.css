@@ -21,6 +21,7 @@
 }
 
 .mlv-rail__grip {
+  --mlv-focus: var(--mlv-focus-strong);
   position: absolute;
   top: 0;
   left: -2px;
@@ -184,9 +185,12 @@
   background: var(--mlv-border-strong);
 }
 
-.mlv-rail[data-mode="sheet"] > .mlv-rail__grip:hover::after,
-.mlv-rail[data-mode="sheet"] > .mlv-rail__grip:focus-visible::after {
+.mlv-rail[data-mode="sheet"] > .mlv-rail__grip:hover::after {
   background: var(--mlv-accent);
+}
+
+.mlv-rail[data-mode="sheet"] > .mlv-rail__grip:focus-visible::after {
+  background: var(--mlv-focus-strong);
 }
 
 .mlv-rail__grip:focus-visible {
@@ -257,6 +261,7 @@
   background: none;
   cursor: pointer;
   text-align: left;
+  --mlv-focus: var(--mlv-focus-strong);
 }
 
 .mlv-issue:focus-visible {
@@ -715,6 +720,7 @@
   border: 1px solid var(--mlv-border);
   border-radius: var(--mlv-r-btn);
   background: var(--mlv-surface-2);
+  --mlv-focus: var(--mlv-focus-strong);
 }
 
 .mlv-insp__issue-head {
@@ -820,10 +826,11 @@
 }
 
 .mlv-outline__item:focus-visible > .mlv-outline__row {
-  box-shadow: 0 0 0 2px var(--mlv-focus);
+  box-shadow: 0 0 0 2px var(--mlv-focus-strong);
 }
 
 .mlv-outline__row {
+  --mlv-focus: var(--mlv-focus-strong);
   display: flex;
   align-items: center;
   gap: var(--mlv-s3);
@@ -990,6 +997,7 @@
 
 /* the selected finding row expands in place */
 .mlv-issue__detail {
+  --mlv-focus: var(--mlv-focus-strong);
   padding: var(--mlv-s3) var(--mlv-s5) var(--mlv-s5) var(--mlv-s8);
   border-left: 2px solid var(--mlv-accent);
   margin: 0 var(--mlv-s3) var(--mlv-s3);

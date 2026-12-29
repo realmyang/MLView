@@ -52,6 +52,8 @@ export interface KeyContext {
   sheetOpen(): boolean;
   /** Close the Refine… popover; false when it is not open. */
   closeHeaderPanels(): boolean;
+  /** Hide the open search results dropdown; false when it is not open. */
+  closeSearchResults?(): boolean;
   /** Collapse the open bottom panel to its tab strip; false when there is none. */
   collapseSheet(): boolean;
   announce(text: string): void;
@@ -81,6 +83,7 @@ export function commandPortFor(ctx: KeyContext): CommandPort {
       if (ctx.sheetOpen()) ctx.toggleShortcuts(false);
       // The panels that open over the diagram from the header, before anything on the canvas.
       else if (ctx.closeHeaderPanels()) return true;
+      else if (ctx.closeSearchResults && ctx.closeSearchResults()) return true;
       // The phase index's open list (the pill's), a small panel over the diagram.
       else if (ctx.closePhasePopover()) return true;
       // The legend is a PANEL over the diagram, opened with `l` and closed with

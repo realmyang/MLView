@@ -15,6 +15,8 @@ export {
   quoteMatches,
   splitLines,
   decodeSourceText,
+  readSourceBytes,
+  SourceReadError,
   MAX_SOURCE_BYTES,
   MAX_DOCUMENT_BYTES
 } from './workflowDocument';

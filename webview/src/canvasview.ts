@@ -296,6 +296,13 @@ export class CanvasView {
       hoverNodeId: () => this.emphasis.hoverNodeId,
       lockedNodeId: () => this.emphasis.lockedNodeId,
       hoverEdgeId: () => this.edgeHover.hoveredId,
+      focusedEdgeId: () => {
+        const doc = this.canvasEl.ownerDocument;
+        const active = doc ? (doc.activeElement as Element | null) : null;
+        if (!active || !this.canvasEl.contains(active) || !active.classList.contains('mlv-edge__hit')) return null;
+        const g = typeof active.closest === 'function' ? active.closest('.mlv-edge[data-edge-id]') : null;
+        return g ? g.getAttribute('data-edge-id') : null;
+      },
       toast: (text) => this.toasts.show(text),
       // The cap of a far connection takes the colour its line is drawn in.
       onFlowChange: () => this.host.onFarStale(),
@@ -316,7 +323,7 @@ export class CanvasView {
       keep: (issue) => this.host.keep(issue),
       announce: (text) => this.host.announce(text),
       toast: (text) => this.toasts.show(text),
-      hoverHeld: () => this.hoverHeld,
+      hoverHeld: () => this.hoverHeld || this.overview.open,
     });
 
     // Which cable the pointer owns is decided by geometry, not by document
@@ -342,7 +349,7 @@ export class CanvasView {
       changed: () => this.syncBundles(),
       openDelayMs: HOVER_OPEN_MS,
       closeDelayMs: HOVER_CLOSE_MS,
-      held: () => this.hoverHeld,
+      held: () => this.hoverHeld || this.overview.open,
     });
     // Before the cable resolver's own pointermove, so a real move ends a hold before it resolves.
     this.disposers.push(on(this.canvasEl, 'pointermove', (ev: PointerEvent) => this.trackPointer(ev)));
@@ -440,6 +447,11 @@ export class CanvasView {
   setOverlaySuppressed(suppressed: boolean): void {
     if (this.overlaySuppressed === suppressed) return;
     this.overlaySuppressed = suppressed;
+    if (suppressed) {
+      this.emphasis.dropHover();
+      this.edgeHover.drop();
+      this.tooltip.hide();
+    }
     this.syncPhaseIndex();
   }
 
@@ -557,6 +569,8 @@ export class CanvasView {
     const doc = this.canvasEl.ownerDocument;
     const active = doc ? (doc.activeElement as HTMLElement | null) : null;
     this.overviewReturn = active && active !== doc!.body ? active : null;
+    this.emphasis.dropHover();
+    this.edgeHover.drop();
     this.tooltip.hide();
     const input = overviewInput(this.index, (issue) => this.host.keep(issue));
     const size = this.viewport.size();
@@ -975,6 +989,7 @@ export class CanvasView {
       openEdge: (id: string, focusEditor: boolean) => this.host.openEdge(id, focusEditor),
       enterEdge: (route: RoutedEdge) => this.edgeHover.enter(route),
       leaveEdge: (route: RoutedEdge) => this.edgeHover.leave(route),
+      isHovered: (route: RoutedEdge) => this.edgeHover.hoveredId === route.id,
       syncBundles: () => this.syncBundles(),
       pulse: (route: RoutedEdge) => this.flow.pulse(route),
       stopFlow: () => this.flow.stop(),
@@ -1447,8 +1462,11 @@ export class CanvasView {
 
   /** The rendered card's accessible name — used by the live announcer. */
   labelOf(id: string): string | null {
-    const element = this.nodeEls.get(id);
-    return element ? element.getAttribute('aria-label') : null;
+    const shown = this.index ? this.index.visibleRepresentative(id, this.collapsedSet) : id;
+    const element = this.nodeEls.get(shown);
+    if (!element) return null;
+    const labelled = element.classList.contains('mlv-group') ? element.querySelector('.mlv-group__header') || element : element;
+    return labelled.getAttribute('aria-label');
   }
 
   toast(text: string): void {
@@ -1469,6 +1487,7 @@ export class CanvasView {
   }
 
   destroy(): void {
+    this.viewport.destroy();
     this.drainSceneDisposers();
     this.phaseIndex.destroy();
     this.overview.destroy();

@@ -53,6 +53,8 @@
 
 /* ── high contrast ──────────────────────────────────────────────────── */
 
+body.vscode-high-contrast .mlv-edge__weightbg,
+body.vscode-high-contrast-light .mlv-edge__weightbg,
 :root[data-theme="hc"] .mlv-edge__weightbg,
 .mlv-root[data-theme="hc"] .mlv-edge__weightbg {
   stroke: currentColor;

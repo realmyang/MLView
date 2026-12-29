@@ -56,8 +56,10 @@ export interface WalkBarCallbacks {
   onFilter(filter: WalkFilter): void;
   /** Previous (-1) or Next (+1): as k and j. */
   onStep(delta: number): void;
-  /** Exit, or Escape inside the bar: the walk ends and the diagram gets the focus back. */
+  /** Exit button: the walk ends and the diagram gets the focus back. */
   onExit(): void;
+  /** Escape inside the bar: dismisses higher overlays first, otherwise exits the walk. */
+  onEscape?(): void;
   /**
    * A walk key pressed while the focus is in the bar (j, k, [, ], u, U, n, p, o), or ← or → while
    * it is on the far line. True when the walk used it.
@@ -248,7 +250,8 @@ export class WalkBar {
       if (ev.key === 'Escape') {
         ev.preventDefault();
         ev.stopPropagation();
-        cb.onExit();
+        if (cb.onEscape) cb.onEscape();
+        else cb.onExit();
         return;
       }
       // On the far line ← and → are the diagram's: the end that lies that way. A click on the line
