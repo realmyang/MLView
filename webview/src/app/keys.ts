@@ -39,8 +39,30 @@ export function onCanvasKey(app: App, ev: KeyboardEvent): void {
     }
     return;
   }
-  const port = commandPort(app);
-  handleCanvasKey(ev, canvasCommands(holdingHover(app, app.view.overviewOpen ? closingOverview(app, port) : port)));
+  const base = commandPort(app);
+  const port = app.viewMode === 'list' ? listModePort(app, base) : app.view.overviewOpen ? closingOverview(app, base) : base;
+  handleCanvasKey(ev, canvasCommands(app.viewMode === 'list' ? port : holdingHover(app, port)));
+}
+
+/**
+ * In the list view, canvas-only zoom/fit/overlay shortcuts no-op cleanly so they never leave
+ * invisible overlays open on the hidden canvas.
+ */
+function listModePort(app: App, port: CommandPort): CommandPort {
+  return {
+    ...port,
+    zoom: () => undefined,
+    fit: () => undefined,
+    toggleFocusMode: () => undefined,
+    toggleLegend: () => undefined,
+    toggleFlow: () => undefined,
+    replayFlow: () => false,
+    cycleConnections: () => false,
+    walkOtherEnd: () => false,
+    move: () => {
+      if (app.listView) app.listView.focusActive();
+    },
+  };
 }
 
 /**
@@ -143,6 +165,15 @@ function commandPort(app: App): CommandPort {
       return true;
     },
     toggleOverview: () => app.toggleOverview(),
+    toggleViewMode: () => app.setViewMode(app.viewMode === 'list' ? 'canvas' : 'list', { focus: true }),
+    isListView: () => app.viewMode === 'list',
+    blurActiveSurface: () => {
+      const surface = app.viewMode === 'list' && app.listView ? app.listView.root : app.view.canvasEl;
+      const active = surface.ownerDocument ? (surface.ownerDocument.activeElement as HTMLElement | null) : null;
+      if (!active || !surface.contains(active)) return false;
+      active.blur();
+      return true;
+    },
     walking: () => app.walk.active,
     endWalk: () => app.walk.stop(),
     review: () => app.walk.toggle(),

@@ -115,12 +115,14 @@ revision ID must differ from the published revision's ID and its parent's ID;
 MLView keeps no longer history, so never reuse earlier IDs.
 
 Every helper command prints one JSON object with `ok` and `errors`, except a
-successful `excerpt` (it prints the evidence record) and command-line usage
+single-record `excerpt` (it prints the evidence record) and command-line usage
 errors (a missing argument or an unknown option), which the argument parser
 reports as plain text on stderr with exit status 2 and no JSON.
 
 ```sh
 python3 <skill-directory>/scripts/artifact.py excerpt <file> --lines <start>[-<end>] [--cell <n>] [--id <evidence-id>] --workspace <workspace-folder>
+python3 <skill-directory>/scripts/artifact.py excerpt --batch <specs.json> --workspace <workspace-folder>
+python3 <skill-directory>/scripts/artifact.py upsert <draft> --patch <patch.json> --workspace <workspace-folder>
 ```
 
 `excerpt` is read-only: for a workspace-relative `<file>` it prints one line,
@@ -128,11 +130,17 @@ python3 <skill-directory>/scripts/artifact.py excerpt <file> --lines <start>[-<e
 accepts it (same path rules, MLView files refused, `--cell` required for
 `.ipynb` and refused elsewhere); a bad path or range exits 1 with `errors`.
 Without `--id`, the ID joins a slug of the path, 8 hex digits of its SHA-256
-and the range. `upsert --record` holds one record or a JSON array of records
-for the same collection, each ID once, applied in order and validated once:
-all are written or none;
-`upsert` then adds `records` (each `id` and `action`), plus `id` and `action`
-for a single record, and `draft` and `collection`.
+and the range. `excerpt --batch` reads a JSON array of excerpt specs (`file`,
+`lines` or `line`/`endLine`, optional `cell` and `id`), reads each file once,
+and prints `{"ok": true, "errors": [], "records": [...]}`. `upsert --record`
+holds one record or a JSON array of records for the same collection, each ID
+once, applied in order and validated once: all are written or none; `upsert`
+then adds `records` (each `id` and `action`), plus `id` and `action` for a
+single record, and `draft` and `collection`. `upsert --patch` takes a JSON
+object mapping editable collections (`phases`, `evidence`, `nodes`, `edges`,
+`findings`) to a record or non-empty array of records, applies them atomically
+in dependency order, validates once, and adds `draft`, `collections`, and
+`records`.
 
 Each error has `code`, `path`, and `message`. `quote_mismatch` adds `id`,
 `file`, `cell`, `line`, `endLine`, `citedLines`, `quoteLines`, `difference`
@@ -150,8 +158,7 @@ the last value, so other errors show in the same run. A successful `validate`,
 block publication. `validate` adds `revision`, `files`, `basis` (counts of
 observed, inferred and unresolved nodes, edges and findings) and, with
 `--include-document`, `document`; `publish` adds `output` and `revision`. Each
-hygiene warning code lists at most 10 entries, then a count. A relative draft
-or `--record` path is resolved against `--workspace`, which must be an
+hygiene warning code lists at most 10 entries, then a count. A relative draft, `--record`, `--patch`, or `--batch` path is resolved against `--workspace`, which must be an
 existing directory (`workspace_path`). Output never contains absolute paths.
 
 <!-- helper-codes:begin -->

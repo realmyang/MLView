@@ -263,8 +263,10 @@ function onRefineResult(app: App, result: ActionResult, serial: number): void {
     custom.value = '';
     status.textContent = '';
     const opener = composerOpeners.get(composer) || null;
+    const listOpener = composerListOpeners.get(composer) || null;
     composerOpeners.delete(composer);
-    restoreFocus(opener, refine);
+    composerListOpeners.delete(composer);
+    restoreComposerFocus(app, opener, listOpener, refine);
     app.saveSoon();
     return;
   }
@@ -276,9 +278,55 @@ function onRefineResult(app: App, result: ActionResult, serial: number): void {
 
 /**
  * What had the focus when the Refine… popover opened (the Refine… button, or the
- * Selection pane's Challenge or Refine… button); closing gives it back.
+ * Selection pane's / List view's Challenge or Refine… button); closing gives it back.
  */
 const composerOpeners = new WeakMap<HTMLElement, HTMLElement>();
+const composerListOpeners = new WeakMap<HTMLElement, { claimKey: string; control: 'challenge' | 'refine' }>();
+
+function listOpenerFor(element: HTMLElement | null): { claimKey: string; control: 'challenge' | 'refine' } | null {
+  if (!element || typeof element.closest !== 'function') return null;
+  const control = element.classList.contains('mlv-listview__challenge')
+    ? 'challenge'
+    : element.classList.contains('mlv-listview__refine')
+      ? 'refine'
+      : null;
+  if (!control) return null;
+  const detail = element.closest('.mlv-listview__detail') as HTMLElement | null;
+  const claimKey = detail ? detail.getAttribute('data-detail-key') : null;
+  return claimKey ? { claimKey, control } : null;
+}
+
+function restoreComposerFocus(
+  app: App,
+  opener: HTMLElement | null,
+  listOpener: { claimKey: string; control: 'challenge' | 'refine' } | null,
+  refine: HTMLButtonElement | null,
+): void {
+  if (listOpener && app.viewMode === 'list' && app.listView) {
+    if (opener && opener.isConnected && app.listView.root.contains(opener)) {
+      restoreFocus(opener, refine);
+      return;
+    }
+    const details = app.listView.root.querySelectorAll('.mlv-listview__detail');
+    let rebuilt: HTMLElement | null = null;
+    for (let i = 0; i < details.length; i++) {
+      const detail = details[i] as HTMLElement;
+      if (detail.getAttribute('data-detail-key') === listOpener.claimKey) {
+        rebuilt = detail.querySelector(
+          listOpener.control === 'challenge' ? '.mlv-listview__challenge' : '.mlv-listview__refine',
+        ) as HTMLElement | null;
+        break;
+      }
+    }
+    if (rebuilt) {
+      restoreFocus(rebuilt, refine);
+      return;
+    }
+    app.listView.focusActive();
+    return;
+  }
+  restoreFocus(opener, refine);
+}
 
 /** The composer names its target by its authored label; the id stays on `data-selection-id` and in the prompt. */
 function selectionLabel(app: App, value: ComposerSelection): string {
@@ -325,6 +373,7 @@ export function decorateWorkflow(app: App, document: WorkflowDocument, restored?
   const fromRestore = !captured && !!restored;
   const oldComposer = panel.querySelector<HTMLElement>('.mlv-workflow__composer');
   const opener = oldComposer ? composerOpeners.get(oldComposer) || null : null;
+  const listOpener = oldComposer ? composerListOpeners.get(oldComposer) || null : null;
   clear(panel);
   panel.setAttribute('data-revision', document.revision.id);
   panel.setAttribute('aria-label', 'Refinement');
@@ -347,6 +396,7 @@ export function decorateWorkflow(app: App, document: WorkflowDocument, restored?
   composer.setAttribute('aria-modal', 'true');
   composer.setAttribute('aria-label', 'Refine');
   if (opener) composerOpeners.set(composer, opener);
+  if (listOpener) composerListOpeners.set(composer, listOpener);
   const selected = add(composer, el('span', 'mlv-workflow__selection'));
   const intent = add(composer, el('select', 'mlv-input mlv-workflow__intent')) as HTMLSelectElement;
   intent.setAttribute('aria-label', 'Refinement intent');
@@ -386,8 +436,15 @@ export function decorateWorkflow(app: App, document: WorkflowDocument, restored?
       app.search.hideResults();
       // Remember who opened it; a Challenge button presses Refine… for itself.
       const active = refine.ownerDocument.activeElement as HTMLElement | null;
-      if (active && !composer.contains(active) && active !== refine.ownerDocument.body) composerOpeners.set(composer, active);
-      else composerOpeners.delete(composer);
+      if (active && !composer.contains(active) && active !== refine.ownerDocument.body) {
+        composerOpeners.set(composer, active);
+        const listMeta = listOpenerFor(active);
+        if (listMeta) composerListOpeners.set(composer, listMeta);
+        else composerListOpeners.delete(composer);
+      } else {
+        composerOpeners.delete(composer);
+        composerListOpeners.delete(composer);
+      }
     } else {
       bumpRefineSerial(app);
       status.textContent = '';
@@ -476,9 +533,11 @@ export function closeComposer(app: App, giveFocusBack = false): boolean {
   const status = composer.querySelector<HTMLElement>('.mlv-workflow__status');
   if (status) status.textContent = '';
   const opener = composerOpeners.get(composer) || null;
+  const listOpener = composerListOpeners.get(composer) || null;
   composerOpeners.delete(composer);
+  composerListOpeners.delete(composer);
   if (refine) refine.setAttribute('aria-expanded', 'false');
-  if (giveFocusBack) restoreFocus(opener, refine);
+  if (giveFocusBack) restoreComposerFocus(app, opener, listOpener, refine);
   app.saveSoon();
   return true;
 }

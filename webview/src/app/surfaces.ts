@@ -44,17 +44,18 @@ export function renderChrome(app: App): void {
   if (app.exceptionsOn && notObserved.steps + notObserved.connections + notObserved.findings === 0) {
     app.exceptionsOn = false;
     app.view.canvasEl.removeAttribute('data-exceptions');
+    if (app.listView) app.listView.root.removeAttribute('data-exceptions');
   }
   app.chrome.update({
     graph: app.graph,
     document: app.graph ? app.workflowDocument : null,
     flowOn: app.flowOn,
     legendOpen: app.legendOpen,
-    hasSelection: !!app.selection,
+    hasSelection: app.canZoomSelection(),
     filters: app.filters.value,
     visibleCounts: visibleCounts(app),
     phaseIndexShown: !app.view.phaseIndexHidden,
-    phaseIndexUnavailable: app.view.phaseIndexUnavailable(),
+    phaseIndexUnavailable: app.viewMode === 'list' ? 'Canvas view only' : app.view.phaseIndexUnavailable(),
     overviewOpen: app.view.overviewOpen,
     railOpen: app.railOpen,
     freshness: freshnessStatus(app.workflowDocument, app.freshness),
@@ -63,6 +64,7 @@ export function renderChrome(app: App): void {
     exceptionsOn: app.exceptionsOn,
     railMode: app.railMode,
     walking: !!app.walk && app.walk.active,
+    viewMode: app.viewMode,
   });
 }
 
@@ -92,5 +94,25 @@ export function renderRail(app: App): void {
     // The comparison with the revision this panel showed before.
     changes: app.graph ? app.revisionChanges : null,
     replaced: app.graph ? app.revisionReplaced : null,
+  });
+}
+
+/** Repaint the list view when it is active (skips DOM work while the canvas is shown). */
+export function renderListView(app: App): void {
+  if (!app.listView || app.viewMode !== 'list') return;
+  app.listView.update({
+    index: app.index,
+    document: app.graph ? app.workflowDocument : null,
+    selection: app.selection,
+    collapsed: app.view.collapsed,
+    keep: app.filters.keep,
+    query: app.filters.value.query,
+    staleReason: (file) => app.freshness.reasonOf(file),
+    staleReasons: app.freshness.list().map((item) => item.reason),
+    changes: app.graph ? app.revisionChanges : null,
+    walk: app.walk ? app.walk.paneMark() : null,
+    walkClaim: app.walk && app.walk.active ? app.walk.current() : null,
+    walking: !!app.walk && app.walk.active,
+    exceptionsOn: app.exceptionsOn,
   });
 }

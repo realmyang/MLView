@@ -58,7 +58,7 @@ export function claimPage(root: HTMLElement): () => void {
 let shellSeq = 0;
 
 /** Build the empty shell inside `root`. Chrome and rail are appended by the app. */
-export function buildShell(root: HTMLElement, theme: ThemeKind): Shell {
+export function buildShell(root: HTMLElement, theme: ThemeKind, onSkip?: () => void): Shell {
   root.classList.add('mlv-root');
   root.setAttribute('data-theme', theme);
   clear(root);
@@ -90,6 +90,10 @@ export function buildShell(root: HTMLElement, theme: ThemeKind): Shell {
   skip.href = '#' + canvas.id;
   on(skip, 'click', (ev: MouseEvent) => {
     ev.preventDefault();
+    if (onSkip) {
+      onSkip();
+      return;
+    }
     try {
       canvas.focus();
     } catch (_e) {

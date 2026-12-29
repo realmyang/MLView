@@ -344,12 +344,16 @@ export class ReviewWalk {
   }
 
   /**
-   * An Open link in the Selection pane while the walk shows that claim: the walk opens it as its
-   * own quote (no notification when it is blocked; the reason goes to the bar and the pane).
+   * An Open link in the Selection pane or on the walked claim in the List view: the walk opens it
+   * as its own quote (no notification when it is blocked; the reason goes to the bar and the pane).
    */
-  openQuote(loc: Loc, focusEditor: boolean): boolean {
+  openQuote(loc: Loc, focusEditor: boolean, claim?: Sel): boolean {
     if (!this.active || !loc.evidenceId) return false;
-    if (this.app.railTab !== 'inspector' || !sameClaim(this.current(), this.app.selection)) return false;
+    if (claim) {
+      if (!sameClaim(this.current(), claim)) return false;
+    } else if (this.app.railTab !== 'inspector' || !sameClaim(this.current(), this.app.selection)) {
+      return false;
+    }
     const at = this.currentLocs().findIndex((item) => item.evidenceId === loc.evidenceId);
     if (at < 0) return false;
     this.quote = at;

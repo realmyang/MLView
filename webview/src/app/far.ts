@@ -66,6 +66,17 @@ export class WalkFar {
   sync(): void {
     const app = this.app;
     if (!app.walkBar || !app.view) return;
+    if (app.viewMode === 'list') {
+      app.view.far.clear();
+      app.view.far.setCaps(null, []);
+      app.walkBar.setFar(null);
+      app.walkBar.setFarIdle('');
+      this.shown = false;
+      this.at = null;
+      this.cameFar = null;
+      this.stepping = false;
+      return;
+    }
     const index = app.index;
     const edgeId = this.edge();
     const ends = edgeId ? app.view.far.ends(edgeId) : null;
@@ -118,6 +129,7 @@ export class WalkFar {
    */
   otherEnd(end?: End): boolean {
     const app = this.app;
+    if (app.viewMode === 'list') return false;
     const index = app.index;
     const edgeId = this.edge();
     const ends = edgeId ? app.view.far.ends(edgeId) : null;
@@ -156,6 +168,7 @@ export class WalkFar {
    */
   arrow(key: string): boolean {
     const app = this.app;
+    if (app.viewMode === 'list') return false;
     const edgeId = this.edge();
     const ends = edgeId ? app.view.far.ends(edgeId) : null;
     if (!edgeId || !ends) return false;
@@ -172,6 +185,7 @@ export class WalkFar {
 
   /** What the walk's announcement adds on a connection whose far end is out of view, else ''. */
   announcement(): string {
+    if (this.app.viewMode === 'list') return '';
     const edgeId = this.edge();
     const ends = edgeId && this.shown ? this.app.view.far.ends(edgeId) : null;
     const line = edgeId && ends ? this.line(edgeId, ends) : null;

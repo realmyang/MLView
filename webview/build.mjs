@@ -38,6 +38,9 @@ const CSS_FILES = [
   // has the same specificity as the per-kind stroke rules and has to win on
   // source order.
   'weight.css',
+  // The list view: split-pane vertical reading mode. Before `workflow.css` and
+  // `export.css` so print overrides win.
+  'list.css',
   // The authored-workflow panel and host banner. Before `export.css`, so the
   // print block keeps the last word.
   'workflow.css',

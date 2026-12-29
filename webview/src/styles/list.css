@@ -1,0 +1,727 @@
+/*
+ * The List view: a split-pane-first vertical list of workflow claims grouped by
+ * phase with zero horizontal pan from 360 px to 1440 px.
+ *
+ * Colour discipline matches test/muted-text.test.mjs:
+ *   - only background values already classified in PAINTS;
+ *   - only --mlv-text and --mlv-text-2 for prose and metadata (no --mlv-text-3);
+ *   - never paint --mlv-surface-2 and --mlv-text-2 on the same selector;
+ *   - tags inside rows keep a transparent fill so translucent hover fills never double-stack;
+ *   - --mlv-focus-strong on interactive bars, rows, and quotes for >= 3:1 focus rings.
+ */
+
+.mlv-listview {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--mlv-bg);
+  color: var(--mlv-text);
+}
+
+.mlv-listview[hidden] {
+  display: none;
+}
+
+/* Top toolbar: filter pills on the left, view actions on the right; wraps cleanly when narrow. */
+.mlv-listview__bar {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--mlv-s2) var(--mlv-s3);
+  width: 100%;
+  min-width: 0;
+  padding: var(--mlv-s3) var(--mlv-s4);
+  border-bottom: 1px solid var(--mlv-border);
+  background: var(--mlv-surface);
+  color: var(--mlv-text);
+  --mlv-focus: var(--mlv-focus-strong);
+}
+
+.mlv-listview__filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--mlv-s2);
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.mlv-listview__filters[hidden] {
+  display: none;
+}
+
+.mlv-listview__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--mlv-s2);
+  flex: 0 1 auto;
+  min-width: 0;
+  margin-left: auto;
+}
+
+.mlv-listview__filter {
+  gap: var(--mlv-s2);
+  padding: 2px var(--mlv-s3);
+  white-space: nowrap;
+}
+
+.mlv-listview__filter[aria-pressed="true"] {
+  border-color: var(--mlv-text-2);
+  font-weight: var(--mlv-fw-semi);
+}
+
+.mlv-listview__fcount {
+  color: var(--mlv-text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.mlv-listview__filter[aria-pressed="true"] .mlv-listview__fcount {
+  color: var(--mlv-text);
+}
+
+.mlv-listview__quotesbtn,
+.mlv-listview__expandbtn,
+.mlv-listview__canvasbtn {
+  padding: 2px var(--mlv-s3);
+  white-space: nowrap;
+}
+
+.mlv-listview__quotesbtn[aria-pressed="true"] {
+  border-color: var(--mlv-text-2);
+  font-weight: var(--mlv-fw-semi);
+}
+
+.mlv-listview__expandbtn:disabled {
+  cursor: default;
+  border-style: dashed;
+}
+
+/* Scrollable body: strictly vertical scrolling at every panel width. */
+.mlv-listview__body {
+  flex: 1 1 0;
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  padding: var(--mlv-s4);
+}
+
+.mlv-listview__list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--mlv-s4);
+  width: 100%;
+  min-width: 0;
+}
+
+/* Phase section: left accent rule from stampPhase() tone, neutral surface body. */
+.mlv-listview__phase {
+  width: 100%;
+  min-width: 0;
+  border: 1px solid var(--mlv-border);
+  border-left: 3px solid var(--mlv-stage, var(--mlv-stage-unknown));
+  border-radius: var(--mlv-r-btn);
+  background: var(--mlv-surface);
+  overflow: hidden;
+}
+
+.mlv-listview__phase--workflow {
+  border-left-color: var(--mlv-border-strong);
+}
+
+.mlv-listview__phasehead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--mlv-s2) var(--mlv-s3);
+  width: 100%;
+  min-width: 0;
+  padding: var(--mlv-s3) var(--mlv-s4);
+  border: 0;
+  background: color-mix(in srgb, var(--mlv-text) 5%, var(--mlv-surface));
+  color: var(--mlv-text);
+  font-size: var(--mlv-fs-12);
+  font-weight: var(--mlv-fw-semi);
+  line-height: var(--mlv-lh-tight);
+  text-align: left;
+  cursor: pointer;
+  --mlv-focus: var(--mlv-focus-strong);
+}
+
+.mlv-listview__phasehead:focus-visible {
+  outline: 2px solid var(--mlv-focus);
+  outline-offset: -2px;
+}
+
+.mlv-listview__chevron {
+  flex: none;
+  color: var(--mlv-text-2);
+  transform: rotate(90deg);
+}
+
+.mlv-listview__phasehead[aria-expanded="false"] .mlv-listview__chevron {
+  transform: rotate(0deg);
+}
+
+.mlv-listview__phaselabel {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.mlv-listview__phasecount {
+  flex: none;
+  color: var(--mlv-text-2);
+  font-size: var(--mlv-fs-11);
+  font-weight: var(--mlv-fw-regular);
+  font-variant-numeric: tabular-nums;
+}
+
+.mlv-listview__phasefindings {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--mlv-s2);
+  flex: none;
+  color: var(--mlv-text-2);
+  font-size: var(--mlv-fs-11);
+  font-weight: var(--mlv-fw-regular);
+}
+
+.mlv-listview__phasefindtext {
+  font-variant-numeric: tabular-nums;
+}
+
+.mlv-listview__items {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-width: 0;
+}
+
+/* One claim item: primary interactive row plus optional inline detail drawer. */
+.mlv-listview__item {
+  width: 100%;
+  min-width: 0;
+  border-top: 1px solid var(--mlv-border);
+}
+
+.mlv-listview__row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: var(--mlv-s2) var(--mlv-s3);
+  width: 100%;
+  min-width: 0;
+  padding: var(--mlv-s3) var(--mlv-s4);
+  padding-left: calc(var(--mlv-s4) + var(--mlv-list-depth, 0) * 14px);
+  border-left: 2px solid transparent;
+  background: transparent;
+  color: var(--mlv-text);
+  text-align: left;
+  --mlv-focus: var(--mlv-focus-strong);
+}
+
+.mlv-listview__row:hover {
+  background: var(--mlv-surface-2);
+}
+
+.mlv-listview__row.is-selected {
+  background: var(--mlv-surface-2);
+  border-left-color: var(--mlv-focus);
+}
+
+.mlv-listview__row.is-walk {
+  background: color-mix(in srgb, var(--mlv-accent) 12%, transparent);
+  border-left-color: var(--mlv-focus);
+}
+
+.mlv-listview__row.is-stale {
+  border-left-color: var(--mlv-stale-ink);
+}
+
+.mlv-listview__rowlead {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--mlv-s2) var(--mlv-s3);
+  flex: 1 1 280px;
+  min-width: 0;
+}
+
+.mlv-listview__rowmain {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--mlv-s2) var(--mlv-s3);
+  flex: 1 1 0;
+  min-width: 0;
+  border-radius: var(--mlv-r-chip);
+  color: var(--mlv-text);
+  text-align: left;
+  cursor: pointer;
+}
+
+.mlv-listview__rowmain:focus-visible {
+  outline: 2px solid var(--mlv-focus);
+  outline-offset: 2px;
+}
+
+body.vscode-high-contrast .mlv-listview__row.is-walk,
+body.vscode-high-contrast-light .mlv-listview__row.is-walk,
+:root[data-theme="hc"] .mlv-listview__row.is-walk,
+.mlv-root[data-theme="hc"] .mlv-listview__row.is-walk {
+  background: var(--mlv-surface);
+}
+
+/* Exceptions mode fades observed rows through background only, never opacity, keeping >= 4.5:1 text contrast. */
+.mlv-listview[data-exceptions="on"] .mlv-listview__row[data-basis="observed"] {
+  background: var(--mlv-bg);
+}
+
+.mlv-listview[data-exceptions="on"] .mlv-listview__row[data-basis="observed"]:hover,
+.mlv-listview[data-exceptions="on"] .mlv-listview__row[data-basis="observed"].is-selected {
+  background: var(--mlv-surface-2);
+}
+
+.mlv-listview__fold {
+  flex: none;
+  width: 22px;
+  min-width: 22px;
+  height: 22px;
+  min-height: 22px;
+  padding: 0;
+  border-color: transparent;
+  background: transparent;
+  color: var(--mlv-text-2);
+}
+
+.mlv-listview__foldicon {
+  transform: rotate(90deg);
+}
+
+.mlv-listview__fold[aria-expanded="false"] .mlv-listview__foldicon {
+  transform: rotate(0deg);
+}
+
+.mlv-listview__icon {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  color: var(--mlv-text-2);
+}
+
+.mlv-listview__edgebadge {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  color: var(--mlv-text-2);
+  font-size: var(--mlv-fs-12);
+  font-weight: var(--mlv-fw-semi);
+}
+
+.mlv-listview__main {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.mlv-listview__headline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--mlv-s1) var(--mlv-s2);
+  min-width: 0;
+}
+
+.mlv-listview__short {
+  flex: none;
+  color: var(--mlv-text);
+  font-size: var(--mlv-fs-11);
+  font-weight: var(--mlv-fw-semi);
+  font-variant-numeric: tabular-nums;
+}
+
+.mlv-listview__title {
+  color: var(--mlv-text);
+  font-size: var(--mlv-fs-13);
+  font-weight: var(--mlv-fw-medium);
+  line-height: var(--mlv-lh-tight);
+  overflow-wrap: anywhere;
+}
+
+.mlv-listview__row.is-selected .mlv-listview__title {
+  font-weight: var(--mlv-fw-semi);
+}
+
+.mlv-listview__ends {
+  color: var(--mlv-text-2);
+  font-size: var(--mlv-fs-12);
+  line-height: var(--mlv-lh-tight);
+  overflow-wrap: anywhere;
+}
+
+.mlv-listview__snippet {
+  margin: 0;
+  color: var(--mlv-text-2);
+  font-size: var(--mlv-fs-11);
+  line-height: var(--mlv-lh-tight);
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
+/* Inline tags inside rows always keep a transparent fill so translucent row backgrounds never double-stack. */
+.mlv-listview__tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: none;
+  min-height: 16px;
+  padding: 0 5px;
+  border: 1px solid var(--mlv-border);
+  border-radius: var(--mlv-r-chip);
+  background: transparent;
+  color: var(--mlv-text);
+  font-size: var(--mlv-fs-10);
+  font-weight: var(--mlv-fw-medium);
+  line-height: 1.3;
+  white-space: nowrap;
+}
+
+.mlv-listview__tag--stale {
+  border-color: var(--mlv-stale-ink);
+}
+
+.mlv-listview__tag--stale .mlv-uicon {
+  color: var(--mlv-stale-ink);
+}
+
+.mlv-listview__tag--finding {
+  border-color: var(--mlv-border-strong);
+}
+
+.mlv-listview__fids {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Trailing action strip: primary file:line jump button, show-on-canvas button, and detail disclosure button. */
+.mlv-listview__rowactions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--mlv-s2);
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  margin-left: auto;
+}
+
+.mlv-listview__loc {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  max-width: 190px;
+  min-height: 22px;
+  padding: 1px var(--mlv-s3);
+  overflow: hidden;
+  font-family: var(--mlv-font-mono);
+  font-size: var(--mlv-fs-11);
+}
+
+.mlv-listview__loc:disabled:hover {
+  background: var(--mlv-surface);
+  border-color: var(--mlv-border);
+}
+
+.mlv-listview__tocanvas {
+  flex: none;
+  min-width: 24px;
+  min-height: 22px;
+  padding: 2px var(--mlv-s2);
+}
+
+.mlv-listview__disclosure {
+  flex: none;
+  min-width: 24px;
+  min-height: 22px;
+  padding: 2px var(--mlv-s2);
+  color: var(--mlv-text);
+}
+
+.mlv-listview__discloseicon {
+  color: var(--mlv-text-2);
+  transform: rotate(0deg);
+}
+
+.mlv-listview__disclosure[aria-expanded="true"] .mlv-listview__discloseicon {
+  transform: rotate(-90deg);
+}
+
+/* Inline detail drawer under an expanded, selected, or quote-previewed row. */
+.mlv-listview__detail {
+  display: flex;
+  flex-direction: column;
+  gap: var(--mlv-s3);
+  width: 100%;
+  min-width: 0;
+  padding: var(--mlv-s3) var(--mlv-s4) var(--mlv-s4);
+  padding-left: calc(var(--mlv-s4) + var(--mlv-list-depth, 0) * 14px + 20px);
+  border-top: 1px solid var(--mlv-border);
+  background: var(--mlv-bg);
+  color: var(--mlv-text);
+  --mlv-focus: var(--mlv-focus-strong);
+}
+
+.mlv-listview__detail .mlv-insp__fix {
+  margin: 0;
+}
+
+.mlv-listview__basis,
+.mlv-listview__change,
+.mlv-listview__caption,
+.mlv-listview__noquotes,
+.mlv-listview__issueid {
+  margin: 0;
+  color: var(--mlv-text-2);
+  font-size: var(--mlv-fs-11);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.mlv-listview__edgemeta {
+  margin: 0;
+  color: var(--mlv-text);
+  font-size: var(--mlv-fs-12);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.mlv-listview__edgekind {
+  color: var(--mlv-text-2);
+  font-size: var(--mlv-fs-11);
+}
+
+.mlv-listview__fulltext {
+  margin: 0;
+  color: var(--mlv-text);
+  font-size: var(--mlv-fs-12);
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+/* Numbered inline quotes. */
+.mlv-listview__quotes {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--mlv-s3);
+  min-width: 0;
+}
+
+.mlv-listview__quote {
+  display: flex;
+  flex-direction: column;
+  gap: var(--mlv-s1);
+  min-width: 0;
+  padding: var(--mlv-s2) 0 0;
+  border-top: 1px solid var(--mlv-border);
+  --mlv-focus: var(--mlv-focus-strong);
+}
+
+.mlv-listview__quote:first-child {
+  padding-top: 0;
+  border-top: 0;
+}
+
+.mlv-listview__quote.is-walk {
+  padding-left: var(--mlv-s3);
+  border-left: 2px solid var(--mlv-focus);
+}
+
+.mlv-listview__qhead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--mlv-s1) var(--mlv-s3);
+  min-width: 0;
+  font-size: var(--mlv-fs-11);
+}
+
+.mlv-listview__qnum {
+  flex: none;
+  min-width: 1.2em;
+  color: var(--mlv-text-2);
+  font-weight: var(--mlv-fw-semi);
+  font-variant-numeric: tabular-nums;
+}
+
+.mlv-listview__qloc {
+  flex: 1 1 160px;
+  min-width: 0;
+  color: var(--mlv-text);
+  font-family: var(--mlv-font-mono);
+  overflow-wrap: break-word;
+}
+
+.mlv-listview__qdir {
+  overflow-wrap: anywhere;
+}
+
+.mlv-listview__qbase {
+  overflow-wrap: break-word;
+}
+
+.mlv-listview__qat {
+  white-space: nowrap;
+}
+
+.mlv-listview__qat,
+.mlv-listview__qrole,
+.mlv-listview__qfresh {
+  color: var(--mlv-text-2);
+}
+
+.mlv-listview__qrole {
+  font-style: italic;
+}
+
+.mlv-listview__qfresh {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: none;
+}
+
+.mlv-listview__qfresh--stale {
+  color: var(--mlv-text);
+}
+
+.mlv-listview__qfresh--stale .mlv-uicon {
+  color: var(--mlv-stale-ink);
+}
+
+.mlv-listview__qopen {
+  flex: none;
+}
+
+.mlv-listview__qwalk {
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
+  margin: 0;
+  color: var(--mlv-text-2);
+  font-size: var(--mlv-fs-11);
+  overflow-wrap: anywhere;
+}
+
+.mlv-listview__quote.is-walk[data-walk-status="blocked"] .mlv-listview__qwalk,
+.mlv-listview__quote.is-walk[data-walk-status="failed"] .mlv-listview__qwalk {
+  color: var(--mlv-text);
+}
+
+.mlv-listview__qwalk .mlv-uicon {
+  flex: none;
+  margin-top: 1px;
+  color: var(--mlv-stale-ink);
+}
+
+.mlv-listview__qpre {
+  margin: 0;
+  padding: var(--mlv-s2) var(--mlv-s3);
+  max-width: 100%;
+  border-radius: var(--mlv-r-chip);
+  background: var(--mlv-surface-2);
+  color: var(--mlv-text);
+  font-family: var(--mlv-font-mono);
+  font-size: var(--mlv-fs-11);
+  line-height: 1.5;
+  overflow-x: hidden;
+  white-space: normal;
+  user-select: text;
+}
+
+.mlv-listview__qline {
+  display: flex;
+  align-items: baseline;
+  min-width: 0;
+}
+
+.mlv-listview__qln {
+  flex: none;
+  min-width: 3ch;
+  margin-right: var(--mlv-s3);
+  color: var(--mlv-text-2);
+  text-align: right;
+  user-select: none;
+}
+
+.mlv-listview__qcode {
+  flex: 1 1 0;
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* Flow & cited step links inside the expanded drawer. */
+.mlv-listview__flow {
+  min-width: 0;
+}
+
+.mlv-listview__flowlist {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--mlv-s1);
+  font-size: var(--mlv-fs-12);
+  line-height: 1.45;
+}
+
+.mlv-listview__flowitem {
+  overflow-wrap: anywhere;
+}
+
+.mlv-listview__flowbasis {
+  color: var(--mlv-text-2);
+}
+
+.mlv-listview__detailactions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--mlv-s2);
+  padding-top: var(--mlv-s1);
+}
+
+/* Empty / filtered state. */
+.mlv-listview__empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--mlv-s3);
+}
+
+.mlv-listview__emptytext {
+  margin: 0;
+}

@@ -328,11 +328,13 @@ the first view, and **Fit the whole diagram** in the **⋯** menu shows
 everything. Zoomed far out, a card shows only its title.
 
 The header holds the title, the assistant and the revision, search, a toggle
-for each severity with its count, **N not observed**, **Review**, the **⋯**
-menu and **Refine…**. In a narrow editor, search, the revision and **Review**
-move into the menu. The menu also holds the phase overview, the legend, the
-animation, the phase index, the panel, **Fit the whole diagram**, zoom to the
-selection, the SVG and PNG exports and the shortcut sheet.
+for each severity with its count, **N not observed**, **Review**, **List**, the
+**⋯** menu and **Refine…**. In a narrow editor, search, the revision and
+**Review** move into the menu, and **List** becomes an icon button (folding into
+the menu when search is open or the row is full). The menu also holds the phase
+overview, the legend, the animation, the phase index, the panel, **List view**,
+**Fit the whole diagram**, zoom to the selection, the SVG and PNG exports and
+the shortcut sheet.
 
 Ctrl+F (Cmd+F on macOS) or `/` moves to search. Search finds steps, findings,
 ids and cited text. Each result shows its title and where it is cited.
@@ -345,6 +347,32 @@ groups or use focus mode.
 Escape closes one thing at a time, in the order that the
 [key table](#keyboard) gives. When the viewer has nothing left to close, the
 key goes to VS Code.
+
+### The List view
+
+A diagram opens on the canvas. To review claims in a narrow split pane beside
+your code without horizontal panning, switch to **the List view** with `v`,
+the **List** button in the header, or **List view** in the **⋯** menu. Press
+`v` again, click **Canvas** in the List view toolbar, or choose **Show on
+canvas** on a row to return to the canvas (with **Show on canvas** centering
+the selected claim). The viewer remembers whether a panel is in the List view.
+
+The List view groups claims by phase in the diagram's order—steps (with nested
+groups indented and synchronized with canvas collapse state), connections, and
+findings—plus a **Workflow findings** section for findings that cite no step.
+Its toolbar filters by **All claims**, **Not observed**, **Findings**, and
+when applicable **Changed in this revision** or **Changed files** (hidden while
+the review walk bar shows its own filters), toggles inline **Quotes**, and
+collapses or expands all phases. Header search, severity filters, and **N not
+observed** apply to the List view too.
+
+Move between claim rows with the Up and Down arrow keys, Home, and End; click a
+row (or its detail chevron) or press Space to toggle (or Right and Left arrows
+to expand or collapse) a claim's detail drawer or a group; press Enter or
+double-click a row to open cited lines beside the panel (Alt+Enter moves focus
+to the editor); and use inline **Challenge** or **Refine…** buttons on an
+expanded claim. The review walk (`r`, `j`/`k`, `[`/`]`) and **Reveal in
+Diagram** work directly inside the List view without leaving it.
 
 ## Check a claim
 
@@ -658,6 +686,7 @@ The keys act while the keyboard is on the diagram.
 | `o` | In the review walk, on a connection whose other end is out of view: show both ends if they fit the diagram together; if not, go to that end, and o again comes back (the walk stays on the connection) |
 | `0` | Readable view: the whole diagram if it fits at reading size, otherwise phase 1 |
 | `Shift+0` | Phase overview: every phase as a block of its step titles; arrows move between phases, Enter goes to one, Escape comes back |
+| `v` | Switch between the canvas and the list view |
 | `+`, `=` | Zoom in |
 | `-`, `_` | Zoom out |
 | `z` | Zoom to the selection |

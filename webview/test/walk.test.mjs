@@ -553,10 +553,13 @@ test('the bar sits at the foot of the diagram, above the bottom sheet: Tab goes 
       assert.equal(inBar.length, 1, `${width} px: one tab stop in the bar`);
       const at = stops.indexOf(ctx.canvas);
       assert.ok(at >= 0 && at <= 3, `${width} px: the canvas is Tab stop ${at + 1} (${stops.slice(0, at + 1).map((e) => e.className || e.tagName).join(' | ')})`);
-      // In the diagram column, after the canvas; the rail (side panel or bottom sheet) after it.
+      // In the diagram column, after the canvas and list view; the rail (side panel or bottom sheet) after it.
       const bar = $(ctx, '.mlv-walkbar');
+      const listView = $(ctx, '.mlv-listview');
       assert.equal(bar.parentElement, $(ctx, '.mlv-main'), 'the bar is part of the diagram column');
-      assert.equal(bar.previousElementSibling, ctx.canvas, 'directly under the diagram');
+      assert.equal(bar.previousElementSibling, listView, 'directly under the diagram stage (canvas and list view)');
+      assert.equal(listView.previousElementSibling, ctx.canvas, 'list view sits directly after the canvas');
+      assert.equal(listView.hidden, true, 'list view is hidden in canvas mode, so the bar sits directly under the canvas');
       assert.equal(bar.parentElement.nextElementSibling, $(ctx, '.mlv-rail'), 'and directly above the bottom sheet');
       assert.equal(stops[at + 1], inBar[0], 'Tab from the canvas reaches the walk\'s controls');
       assert.ok(stops.indexOf($(ctx, '.mlv-rail__tab[aria-selected="true"]')) > at + 1, 'then the claim in the sheet');

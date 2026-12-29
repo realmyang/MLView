@@ -80,13 +80,16 @@ accepts it (for a notebook add `--cell <n>`, zero-based; lines then count
 within that cell's source). Check that the printed quote shows the claimed
 expression, then paste the record unchanged into the draft. After changing a
 range, run excerpt again; never paste text from an error message.
-Independent excerpt calls may run in parallel where the host allows. For many
-records, a scratch script in the run folder may run excerpt once per range (as
-a subprocess with an argument list, no shell) and write the printed records,
-unchanged, as one JSON array for `upsert`; it never slices or retypes source
-itself.
+For multiple quotes, prefer `excerpt --batch`: write a JSON array of excerpt
+specs (`{"file": ..., "lines": "40-52", "id": ...}`, or integer `line` with
+optional `endLine`, plus zero-based `cell` for notebooks) under
+`.mlview/llm/<run-id>/` with the host's file tool and run one plain helper
+command; the helper reads each cited file once and prints `{"ok": true,
+"records": [...]}` ready for the draft or `upsert`. Single-record calls remain
+available for one-off or retried ranges:
 
 ```sh
+python3 <skill-directory>/scripts/artifact.py excerpt --batch .mlview/llm/<run-id>/excerpts.json --workspace .
 python3 <skill-directory>/scripts/artifact.py excerpt src/train.py --lines 40-52 --id ev-loss --workspace .
 ```
 
@@ -98,15 +101,21 @@ JavaScript/Python string literal. Author a WorkflowDocument 1.0 using
 `references/WORKFLOW_CONTRACT.md` as the contract. Set `producer.model` to the
 exact model identifier when the host exposes it; otherwise omit it. After the
 first pass over the entrypoint, write and validate a small skeleton (phases,
-the main nodes, a few evidence records), then grow it. For a large draft, add
-records in parts: put one record, or an array of records for one collection,
-in a file in the run folder and apply it with upsert, dependencies first
-(evidence before the nodes citing it, nodes before edges). Upsert needs a valid
-draft and applies all records or none, keeping the prior draft on failure.
-Warnings on an incomplete draft (evidence not yet cited, nodes not yet
-connected) are expected while it grows; act on them in the critique:
+the main nodes, a few evidence records), then grow it. For a large draft, grow
+it in parts under `.mlview/llm/<run-id>/` with the host's file tool and apply
+each part with one plain `upsert` command. Prefer `upsert --patch` when adding
+or updating records across multiple collections atomically: write one JSON
+object mapping any of `phases`, `evidence`, `nodes`, `edges`, and `findings` to
+a record or non-empty array of records; the helper applies collections in
+dependency order and validates the combined draft once, all or nothing, keeping
+the prior draft on failure. For one collection at a time, `--collection <name>
+--record <file>` remains available (dependencies first: evidence before nodes
+citing it, nodes before edges). Warnings on an incomplete draft (evidence not
+yet cited, nodes not yet connected) are expected while it grows; act on them in
+the critique:
 
 ```sh
+python3 <skill-directory>/scripts/artifact.py upsert .mlview/llm/<run-id>/draft.json --workspace . --patch .mlview/llm/<run-id>/patch-1.json
 python3 <skill-directory>/scripts/artifact.py upsert .mlview/llm/<run-id>/draft.json --workspace . --collection nodes --record .mlview/llm/<run-id>/nodes-2.json
 ```
 
@@ -179,9 +188,10 @@ separately from validator repairs.
 Run the helper with `--workspace` set to the VS Code workspace folder that will
 contain the artifact (the folder the user opened; in a monorepo, the opened
 root, not the subproject). Evidence paths are relative to it, and the viewer
-resolves them against it. Relative file, draft, and `--record` paths are also
-resolved against `--workspace`, not your working directory; pass `.` when the
-shell runs in that folder, otherwise its literal absolute path:
+resolves them against it. Relative file, draft, `--batch`, `--record`, and
+`--patch` paths are also resolved against `--workspace`, not your working
+directory; pass `.` when the shell runs in that folder, otherwise its literal
+absolute path:
 
 ```sh
 python3 <skill-directory>/scripts/artifact.py validate .mlview/llm/<run-id>/draft.json --workspace .
@@ -197,10 +207,10 @@ validation are not rounds. Use at most two rounds unless the user or the run
 sets another limit, and count every round in the run exactly.
 
 A refused `upsert` changes nothing, so it is not a repair round: fix the record
-file it names (rerun excerpt for a record with a quote error) and apply it
-again. If the same record file is refused a third time, drop it and name what it
-would have added in a `Not inspected: ... (refused records)` limitation. By
-code:
+or patch file it names (rerun excerpt for a record with a quote error) and
+apply it again. If the same record or patch file is refused a third time, drop
+it and name what it would have added in a `Not inspected: ... (refused records)`
+limitation. By code:
 
 - `quote_mismatch`: rerun excerpt for the intended range and replace the whole
   record; the error's `difference` (first differing line and column) and, when

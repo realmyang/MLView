@@ -40,7 +40,7 @@ import { MoreMenu } from './moremenu.js';
 import { keyLabel } from './platform.js';
 import type { MoreItemId } from './moremenu.js';
 import type { FreshnessStatus } from '../freshness.js';
-import type { Filters, MLGraph, Severity, WorkflowDocument } from '../types.js';
+import type { Filters, MLGraph, Severity, ViewMode, WorkflowDocument } from '../types.js';
 
 export type HeaderLayout = 'narrow' | 'mid' | 'wide' | 'full';
 
@@ -86,6 +86,8 @@ export interface ChromeCallbacks {
   onMenuOpen(): void;
   /** The Review button or the ... menu's item: start the review walk, or end it. */
   onReview(): void;
+  /** The List button or the ... menu's item: switch between the canvas and the list view. */
+  onToggleViewMode(): void;
 }
 
 export interface ChromeState {
@@ -115,6 +117,8 @@ export interface ChromeState {
   railMode: 'docked' | 'sheet';
   /** The review walk is running (Review is pressed). */
   walking: boolean;
+  /** The active diagram view mode (`canvas` or `list`). */
+  viewMode: ViewMode;
 }
 
 /** Inferred or unresolved claims, counted by what they are. */
@@ -184,6 +188,8 @@ export class Chrome {
   private exceptionsBtn: HTMLButtonElement;
   /** Starts or ends the review walk; folds with the revision chip. */
   private reviewBtn: HTMLButtonElement;
+  /** Switches between the canvas and the list view; compact icon button at narrow widths. */
+  private viewBtn: HTMLButtonElement;
   private counts: HTMLElement;
   private coverage: HTMLButtonElement;
   private fresh: HTMLElement;
@@ -306,6 +312,19 @@ export class Chrome {
     on(this.reviewBtn, 'click', () => cb.onReview());
     this.toolbar.appendChild(this.reviewBtn);
 
+    // Switches between the canvas and the list view. Stays as a compact icon button when
+    // narrow with search closed, and folds cleanly into the ... menu when search opens or the row folds.
+    this.viewBtn = el('button', 'mlv-btn mlv-header__view') as HTMLButtonElement;
+    this.viewBtn.type = 'button';
+    this.viewBtn.setAttribute('aria-label', 'List view');
+    this.viewBtn.setAttribute('aria-pressed', 'false');
+    this.viewBtn.title = 'Switch between the canvas and the list view (V)';
+    this.viewBtn.appendChild(uiIcon('listview', 14));
+    add(this.viewBtn, el('span', 'mlv-header__viewlabel', 'List'));
+    this.viewBtn.hidden = true;
+    on(this.viewBtn, 'click', () => cb.onToggleViewMode());
+    this.toolbar.appendChild(this.viewBtn);
+
     this.more = new MoreMenu((id, byKeyboard) => this.pick(id, byKeyboard), () => cb.onMenuOpen());
     this.toolbar.appendChild(this.more.button);
 
@@ -386,6 +405,17 @@ export class Chrome {
     this.fitRow();
   }
 
+  /** Sync the search input with restored or programmatic filter state without opening results. */
+  setQueryText(query: string): void {
+    this.searchInput.value = query;
+    if (!query) {
+      const doc = this.searchInput.ownerDocument;
+      if (!doc || doc.activeElement !== this.searchInput) this.searchOpen = false;
+    }
+    this.syncSearch();
+    this.fitRow();
+  }
+
   private syncSearch(): void {
     const collapsed = this.layout === 'mid' || this.layout === 'narrow';
     const open = !collapsed || this.searchOpen || !!this.searchInput.value;
@@ -407,6 +437,7 @@ export class Chrome {
     this.searchBtn.hidden = !(this.layout === 'mid' && searchFolded);
     this.exceptionsBtn.hidden = !this.hasExceptions || this.fitLevel >= 2;
     this.reviewBtn.hidden = !this.hasDocument || this.layout === 'narrow' || this.fitLevel >= 1;
+    this.viewBtn.hidden = !this.hasDocument || this.fitLevel >= 1 || (this.layout === 'narrow' && this.header.getAttribute('data-search') === 'open');
     for (const [sev, b] of this.sevButtons) b.hidden = !this.sevShown.has(sev) || this.fitLevel >= 4;
     this.sevUnit.hidden = this.sevShown.size === 0 || this.fitLevel >= 4;
     this.header.setAttribute('data-fit', String(this.fitLevel));
@@ -455,6 +486,7 @@ export class Chrome {
       phaseIndexUnavailable: s.phaseIndexUnavailable,
       overviewOpen: s.overviewOpen,
       railOpen: s.railOpen,
+      viewMode: s.viewMode,
       walking: s.walking,
       railMode: s.railMode,
       hasSelection: s.hasSelection,
@@ -472,6 +504,7 @@ export class Chrome {
     else if (id === 'phaseindex') cb.onTogglePhaseIndex(!(this.state && this.state.phaseIndexShown));
     else if (id === 'overview') cb.onOverview();
     else if (id === 'rail') cb.onToggleRail();
+    else if (id === 'listview') cb.onToggleViewMode();
     else if (id === 'fit') cb.onFitWhole();
     else if (id === 'zoomsel') cb.onZoomToSelection();
     else if (id === 'shortcuts') cb.onShortcuts();
@@ -533,6 +566,9 @@ export class Chrome {
     // One name; `aria-pressed` carries the state: "Review the claims, toggle
     // button, pressed" while the walk runs.
     this.reviewBtn.setAttribute('aria-label', 'Review the claims');
+
+    this.viewBtn.setAttribute('aria-pressed', s.viewMode === 'list' ? 'true' : 'false');
+    this.viewBtn.title = 'Switch between the canvas and the list view (V)';
 
     this.syncSearch();
     this.renderStatus(s);

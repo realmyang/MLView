@@ -38,6 +38,7 @@ import { PhaseIndex } from './render/phaseindex.js';
 import type { PhaseRow } from './render/phaseindex.js';
 import { overviewInput } from './render/phaseoverview.js';
 import { PhaseOverview } from './ui/overview.js';
+import { restoreFocus } from './ui/focustrap.js';
 import { FlowBinding } from './render/flowbinding.js';
 import { EdgeHover } from './render/edgehover.js';
 import { Tooltip } from './render/tooltip.js';
@@ -234,7 +235,7 @@ export class CanvasView {
     this.canvasEl.appendChild(this.overview.root);
 
     this.toasts = new Toasts();
-    this.canvasEl.appendChild(this.toasts.root);
+    shell.main.appendChild(this.toasts.root);
 
     this.viewport = new ViewportController(this.canvasEl, this.worldEl, (vp) => {
       this.zoomLevelEl.textContent = Math.round(vp.zoom * 100) + '%';
@@ -599,7 +600,7 @@ export class CanvasView {
     this.overviewReturn = null;
     if (back) {
       this.host.announce('Back to the diagram.');
-      if (hadFocus) this.focusSafely(target && target.isConnected && !this.overview.root.contains(target) ? target : this.canvasEl);
+      if (hadFocus) restoreFocus(target && !this.overview.root.contains(target) ? target : null, this.canvasEl);
     } else if (hadFocus) this.focusSafely(this.canvasEl);
     return true;
   }
@@ -855,6 +856,7 @@ export class CanvasView {
    * apply: the one card that was in view keeps the connection.
    */
   handleResize(): void {
+    if (this.canvasEl.hidden) return;
     type Box = { x: number; y: number; w: number; h: number };
     const kept = this.host.keptTarget();
     const target = kept ? this.targetRect(kept) : null;
@@ -1093,7 +1095,7 @@ export class CanvasView {
     else this.collapsedSet.add(id);
     this.relayout();
     const after = this.frameData.boxes.get(id);
-    if (after && screen) {
+    if (!this.canvasEl.hidden && after && screen) {
       this.viewport.set({
         x: screen.x - after.x * this.viewport.vp.zoom,
         y: screen.y - after.y * this.viewport.vp.zoom,

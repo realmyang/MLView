@@ -226,6 +226,13 @@ function emulateRow(ctx) {
     add('.mlv-chip--exceptions', 150);
     // The Review button (an icon and a word), shown from 620 px until the row folds.
     add('.mlv-header__review', 78);
+    // The List button: an icon and a word from 620 px, a compact icon button when narrow.
+    for (const element of header.querySelectorAll('.mlv-header__view')) {
+      if (visible(ctx, element)) {
+        const label = element.querySelector('.mlv-header__viewlabel');
+        total += (visible(ctx, label) ? 58 : 26) + (tight ? 4 : 6);
+      }
+    }
     add('.mlv-btn--more', 26);
     add('.mlv-workflow__refine', 70, 0);
     return total;
@@ -257,14 +264,20 @@ test('the row folds the revision, "not observed", then the title until Refine…
     assert.equal(item.querySelector('.mlv-moremenu__label').textContent, '3 not observed (1 step, 1 connection, 1 finding)', 'with its count and units');
     item.click();
     assert.equal($(ctx, '.mlv-canvas').getAttribute('data-exceptions'), 'on', 'and it toggles the exceptions');
-    // A field left empty closes, and the row unfolds.
+    // A field left empty closes, and the row unfolds. With all three severities at 541 px, "not
+    // observed" returns to the row while the List button stays folded in the ... menu; with two
+    // severities the closed 541 px row keeps the compact List icon button at data-fit 0.
     input.value = '';
     input.dispatchEvent(new ctx.window.Event('input'));
     input.dispatchEvent(new ctx.window.Event('blur'));
     assert.equal($(ctx, '.mlv-header').getAttribute('data-search'), 'closed');
     assert.ok(need() <= 541);
-    assert.equal($(ctx, '.mlv-header').getAttribute('data-fit'), '0', 'the closed row needs no folding at 541 px');
+    assert.equal($(ctx, '.mlv-header').getAttribute('data-fit'), '1', 'three severities at 541 px fold only the level-1 controls');
     assert.ok(visible(ctx, $(ctx, '.mlv-chip--exceptions')));
+    assert.equal(visible(ctx, $(ctx, '.mlv-header__view')), false, 'List button folds at level 1 when three severities fill 541 px');
+    $(ctx, '.mlv-btn--more').click();
+    assert.ok(visible(ctx, $(ctx, '[data-more-item="listview"]')), 'List view stays in the ... menu');
+    $(ctx, '.mlv-btn--more').click();
     // 320 px (WCAG 1.4.10): the title gives way last, kept for screen readers.
     ctx.resize(320);
     assert.ok(need() <= 320, `the 320 px row fits (needs ${need()})`);
@@ -282,6 +295,18 @@ test('the row folds the revision, "not observed", then the title until Refine…
     assert.ok(visible(ctx, $(ctx, '[data-more-item="about"]')), 'About is in the menu while the chip is folded');
   } finally {
     ctx.app.destroy();
+  }
+  // Two severities at 541 px closed: the compact List icon button fits on the row without folding.
+  const two = await mount(doc(), { width: 541 });
+  try {
+    const needTwo = emulateRow(two);
+    two.app.refreshChrome();
+    assert.ok(needTwo() <= 541, `two-severity 541 px row fits (needs ${needTwo()})`);
+    assert.equal($(two, '.mlv-header').getAttribute('data-fit'), '0', 'closed 541 px row needs no folding with two severities');
+    assert.ok(visible(two, $(two, '.mlv-header__view')), 'compact List icon button stays visible on the row');
+    assert.equal(visible(two, $(two, '.mlv-header__viewlabel')), false, 'label stays hidden when narrow');
+  } finally {
+    two.app.destroy();
   }
 });
 

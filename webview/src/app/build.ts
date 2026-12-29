@@ -21,17 +21,20 @@ import { buildShell, claimPage } from '../ui/shell.js';
 import { ShortcutSheet } from '../ui/shortcuts.js';
 import { SearchController } from '../ui/searchcontroller.js';
 import { HostNotice } from '../ui/hostnotice.js';
+import { ListView } from '../ui/listview.js';
 import { WalkBar } from '../ui/walkbar.js';
 import { runExport } from './exporting.js';
-import { renderChrome, renderRail } from './surfaces.js';
+import { renderChrome, renderListView, renderRail } from './surfaces.js';
 import { syncCollapsed } from './documents.js';
 import { closeComposer, composerOpen } from '../workflow.js';
+import { sameClaim } from '../walk.js';
 import type { CanvasHost } from '../canvas/host.js';
 import type { App } from '../app.js';
+import type { Sel } from '../types.js';
 
 /** Build the shell, every panel, and the canvas; then mount them on the root. */
 export function buildAppUi(app: App): void {
-  const shell = buildShell(app.root, app.themes.kind);
+  const shell = buildShell(app.root, app.themes.kind, () => focusCanvas(app));
   app.releasePage = claimPage(app.root);
   app.liveEl = shell.live;
   app.view = new CanvasView(shell, canvasHost(app));
@@ -51,6 +54,7 @@ export function buildAppUi(app: App): void {
     // keyboard activation (a click with no pointer detail) also moves the focus into it.
     onAbout: (byKeyboard) => app.showAbout({ focus: byKeyboard }),
     onZoom: (dir) => {
+      if (app.viewMode === 'list') return;
       app.dismissOverviewForDiagramAction();
       app.view.zoomStep(dir);
     },
@@ -60,10 +64,7 @@ export function buildAppUi(app: App): void {
     // The ... menu's Phase overview, as Shift+0 (it closes an open one).
     onOverview: () => app.toggleOverview(true),
     onToggleRail: () => app.toggleRail(),
-    onFitWhole: () => {
-      app.dismissOverviewForDiagramAction();
-      app.view.fitWhole();
-    },
+    onFitWhole: () => app.onFitWhole(),
     onZoomToSelection: () => app.zoomToSelection(),
     onExport: (action) => runExport(app, action),
     onShortcuts: () => app.toggleShortcuts(true),
@@ -82,6 +83,7 @@ export function buildAppUi(app: App): void {
       app.walk.toggle();
       if (!wasActive && app.walk.active) focusCanvas(app);
     },
+    onToggleViewMode: () => app.setViewMode(app.viewMode === 'list' ? 'canvas' : 'list', { focus: true }),
   }, shell.zoomBar);
 
   // The header is the first thing after the skip link; the ... menu's panel goes on the app root,
@@ -138,19 +140,52 @@ export function buildAppUi(app: App): void {
       if (app.walk.start('changed')) focusCanvas(app);
     },
   });
+  // The list view: a split-pane-first reading mode mounted directly after the canvas and before
+  // the review walk bar inside `<main>`.
+  app.listView = new ListView({
+    onSelect: (sel, ev) => {
+      app.select(sel);
+      app.doubleClick.arm(ev, () => {
+        app.listView.ensureExpanded(sel);
+        openListClaim(app, sel, false);
+      });
+    },
+    onJumpToClaim: (sel) => {
+      app.expandSelectionAncestors(sel);
+      app.select(sel);
+      app.listView.revealClaim(sel, { focus: true });
+    },
+    onOpen: (loc, focusEditor, sel) => {
+      if (!app.walk.openQuote(loc, !!focusEditor, sel)) app.openLocation(loc, focusEditor);
+    },
+    onOpenClaim: (sel, focusEditor) => openListClaim(app, sel, focusEditor),
+    onShowOnCanvas: (sel) => app.showClaimOnCanvas(sel),
+    onToggleGroup: (nodeId) => {
+      if (app.index && app.index.isGroup(nodeId)) app.view.toggleCollapse(nodeId);
+    },
+    onChallenge: () => openComposer(app, 'challenge'),
+    onRefine: () => openComposer(app, null),
+    onClearFilters: () => app.clearFilters(),
+    onSwitchToCanvas: () => app.setViewMode('canvas', { focus: true }),
+    onViewerKey: (ev) => app.onKeyDown(ev),
+  });
+
   app.root.appendChild(app.notice.root);
   app.root.appendChild(shell.body);
   shell.body.appendChild(shell.main);
+  shell.main.appendChild(app.listView.root);
   shell.main.appendChild(app.walkBar.root);
+  shell.main.appendChild(app.view.toasts.root);
 
   app.search = new SearchController(app.chrome.searchInput, app.chrome.results, {
     index: () => app.index,
     activate: (hit) => app.activateHit(hit),
     onQueryChanged: (query) => {
       app.filters.patch({ query });
+      renderListView(app);
       app.saveSoon();
     },
-    blurToCanvas: () => app.view.canvasEl.focus(),
+    blurToCanvas: () => focusCanvas(app),
   }, app.chrome.search);
 
   // Entering the search field directly or pressing outside the Refine… popover dismisses it so it
@@ -166,7 +201,7 @@ export function buildAppUi(app: App): void {
         if (
           target &&
           typeof target.closest === 'function' &&
-          target.closest('.mlv-workflow__composer, .mlv-workflow__refine, .mlv-insp__challenge, .mlv-insp__refine')
+          target.closest('.mlv-workflow__composer, .mlv-workflow__refine, .mlv-insp__challenge, .mlv-insp__refine, .mlv-listview__challenge, .mlv-listview__refine')
         ) {
           return;
         }
@@ -266,13 +301,32 @@ export function buildAppUi(app: App): void {
   app.setRailOpen(app.railOpen);
 }
 
-/** Give the keyboard back to the diagram. */
+/** Give the keyboard back to the active diagram surface (canvas or list view). */
 function focusCanvas(app: App): void {
+  if (app.viewMode === 'list' && app.listView) {
+    app.listView.focusActive();
+    return;
+  }
   try {
     app.view.canvasEl.focus();
   } catch (_e) {
     /* the canvas may already be torn down */
   }
+}
+
+/** Open a claim's cited source from the list view, respecting the active review walk quote. */
+function openListClaim(app: App, sel: Sel, focusEditor: boolean): void {
+  if (!sameClaim(app.selection, sel)) app.select(sel);
+  if (app.walk.active && app.walkOwns(sel)) {
+    app.walk.reopen(focusEditor);
+    return;
+  }
+  let loc = app.locOf(sel);
+  if (!loc && sel.kind === 'issue' && app.index) {
+    const issue = app.index.issueById.get(sel.id);
+    if (issue && issue.relatedLocs.length && issue.relatedLocs[0].file) loc = issue.relatedLocs[0];
+  }
+  if (loc) app.openLocation(loc, focusEditor);
 }
 
 /** What the canvas is allowed to ask of the application. */
@@ -304,6 +358,7 @@ export function canvasHost(app: App): CanvasHost {
       syncCollapsed(app);
       app.view.applySelection(app.selection);
       renderRail(app);
+      renderListView(app);
       app.saveSoon();
       // A group folded or opened under the walk's connection; its ends are drawn anew.
       app.far.sync();

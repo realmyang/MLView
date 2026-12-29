@@ -5,6 +5,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- In the viewer, **the List view** provides a vertical, phase-grouped reading
+  mode built for narrow split-pane review beside code (toggled with `v`, the
+  header **List** button, or **List view** in the `...` menu). It preserves
+  drawn claim order and nested group collapse synchronized with the canvas,
+  supports claim filters (**All claims**, **Not observed**, **Findings**,
+  **Changed in this revision**, and **Changed files**), an inline **Quotes**
+  toggle, header search and severity filtering, roving keyboard navigation
+  (`ArrowUp`/`ArrowDown`/`Home`/`End`, `Space`, `Enter`/`Alt+Enter`), inline
+  **Challenge** and **Refine…** actions, Review Walk and **Reveal in Diagram**
+  parity, and **Show on canvas** to jump to a selected claim on the canvas.
+- In the skill helper (`skills/mlview/scripts/artifact.py`), `excerpt --batch`
+  extracts multiple verified evidence records from a JSON spec array in one
+  read-only command while reading each cited file or notebook once, and
+  `upsert --patch` applies multi-collection draft updates atomically in
+  dependency order with a single validation pass.
+
 ### Fixed
 
 - The skill helper now rejects symbolic links anywhere along the `--output`

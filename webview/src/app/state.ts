@@ -10,14 +10,17 @@
 
 import { syncCollapsed } from './documents.js';
 import { composerViewState } from '../workflow.js';
-import { renderChrome, renderRail } from './surfaces.js';
+import { renderChrome, renderListView, renderRail } from './surfaces.js';
 import { sanitizeRailTab, sanitizeSelection } from '../ui/commands.js';
 import type { App } from '../app.js';
 import type { HostBridge, ViewState } from '../types.js';
 
 export function applyState(app: App, state: ViewState, rerender: boolean): void {
   if (!state || typeof state !== 'object') return;
-  if (state.filters) app.filters.restore(state.filters);
+  if (state.filters) {
+    app.filters.restore(state.filters);
+    if (app.chrome) app.chrome.setQueryText(app.filters.value.query);
+  }
   // A tab this viewer does not have (a hand-edited or future state) is ignored.
   const tab = sanitizeRailTab(state.railTab);
   if (tab) app.railTab = tab;
@@ -37,7 +40,9 @@ export function applyState(app: App, state: ViewState, rerender: boolean): void 
   else if (state.phaseIndex === undefined && state.minimapCollapsed === true) app.view.setPhaseIndex({ folded: true });
   else if (state.phaseIndex === undefined && rerender) app.view.setPhaseIndex({ folded: false, hidden: false });
   if (typeof state.flow === 'boolean') app.setFlow(state.flow);
-  if (typeof state.legendOpen === 'boolean') app.setLegend(state.legendOpen);
+  if (typeof state.legendOpen === 'boolean' && state.viewMode !== 'list') app.setLegend(state.legendOpen);
+  if (state.viewMode === 'list') app.setViewMode('list', { quiet: !rerender });
+  else if (rerender) app.setViewMode('canvas', { quiet: true });
   // Keys this viewer does not write (`railGroupBy`, `answersOpen`, `diffOnly`, `pipelineChosen`,
   // `scope` and `filters.stages`) are ignored, never an error: the whole document is drawn.
   if (rerender && app.index) {
@@ -45,6 +50,7 @@ export function applyState(app: App, state: ViewState, rerender: boolean): void 
     renderChrome(app);
     renderRail(app);
     app.view.applySelection(app.selection);
+    renderListView(app);
   }
   if (state.viewport) app.view.viewport.set(state.viewport);
 }
@@ -64,6 +70,7 @@ export function snapshotState(app: App): ViewState {
   if (!app.flowOn) state.flow = false;
   // Absent at its default, like `flow` (the rule of this file's header).
   if (app.legendOpen) state.legendOpen = true;
+  if (app.viewMode === 'list') state.viewMode = 'list';
   // Which authored revision the viewport belongs to, so a remount
   // restores it only for that revision.
   if (app.graph && app.workflowRevision) {
