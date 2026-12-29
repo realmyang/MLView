@@ -1271,6 +1271,12 @@ def _draft_path(value: str, root: Path, problems: Problems, label: str = "draft"
     try:
         resolved = path.resolve(strict=True)
     except (FileNotFoundError, NotADirectoryError):
+        try:
+            resolved_root = root.resolve(strict=False)
+            path.resolve(strict=False).relative_to(resolved_root)
+        except (OSError, ValueError, RuntimeError):
+            problems.add("draft_path", label, "must identify an existing file inside the workspace")
+            return None
         problems.add("draft_not_found", label, f"{label} file does not exist" + ("" if Path(value).is_absolute() else RELATIVE_HINT))
         return None
     except (OSError, ValueError, RuntimeError):

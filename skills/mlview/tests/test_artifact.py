@@ -1977,6 +1977,17 @@ class ArtifactTests(unittest.TestCase):
                     code, response = self.run_main("excerpt", "--batch", str(prefix / "batch.json"), "--workspace", str(self.root))
                     self.assertEqual((1, [("draft_path", "batch")]), (code, [(e["code"], e["path"]) for e in response["errors"]]))
 
+            # Missing absolute paths outside the workspace report draft_path instead of leaking existence.
+            missing_outside = outside / "missing.json"
+            for args, err_path in (
+                (("upsert", str(missing_outside), "--workspace", str(self.root), "--patch", "patch.json"), "draft"),
+                (("upsert", "draft.json", "--workspace", str(self.root), "--patch", str(missing_outside)), "patch"),
+                (("excerpt", "--batch", str(missing_outside), "--workspace", str(self.root)), "batch"),
+            ):
+                with self.subTest(missing_outside=err_path):
+                    code, response = self.run_main(*args)
+                    self.assertEqual((1, [("draft_path", err_path)]), (code, [(e["code"], e["path"]) for e in response["errors"]]))
+
             # Clean external aliases of the workspace root / parent and non-symlink sub/.. remain accepted.
             for good_batch in (
                 alias / "batch.json",
